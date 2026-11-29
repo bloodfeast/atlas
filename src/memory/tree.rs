@@ -1466,10 +1466,26 @@ pub fn check(dir: &Path, index: &str, spec: &TreeSpec) -> Result<Nav> {
 /// An embedder for the tree: the configured model when it loads, else
 /// [`lexical_vectors`].
 pub fn embedder(model: &Path, threads: usize) -> Box<Embed<'static>> {
+    embedder_checked(model, threads).0
+}
+
+/// [`embedder`], and whether the model loaded (false: the lexical fallback,
+/// whose vectors belong under no model's cache key).
+pub fn embedder_checked(model: &Path, threads: usize) -> (Box<Embed<'static>>, bool) {
     match crate::embed::Model::load(model) {
-        Ok(m) => Box::new(move |texts: &[String]| m.embed_many(texts, threads)),
-        Err(_) => Box::new(|texts: &[String]| lexical_vectors(texts)),
+        Ok(m) => (Box::new(move |texts: &[String]| m.embed_many(texts, threads)), true),
+        Err(_) => (Box::new(|texts: &[String]| lexical_vectors(texts)), false),
     }
+}
+
+/// The hash of each memory's embedding text in the tree's folder: the
+/// vectors worth keeping in the cache.
+///
+/// # Errors
+///
+/// As [`read_leaves_pinned`].
+pub fn live_text_shas(dir: &Path, index: &str, spec: &TreeSpec) -> Result<std::collections::HashSet<String>> {
+    Ok(read_leaves_pinned(dir, index, spec)?.iter().map(|l| crate::sha256::hex(embed_text(l).as_bytes())).collect())
 }
 
 #[cfg(test)]

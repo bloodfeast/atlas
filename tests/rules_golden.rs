@@ -72,7 +72,8 @@ fn config(root: &Path) -> PathBuf {
 
 fn command(root: &Path, cfg: &Path) -> Command {
     let mut c = Command::new(exe());
-    c.arg("--config").arg(cfg).current_dir(root).env("ATLAS_HOME", root.join("home")).env("CLAUDE_CONFIG_DIR", root.join("claude")).env("HOME", root).env("USERPROFILE", root).env_remove("ATLAS_CONFIG");
+    // The full profile: the golden is the surface before profiles.
+    c.arg("--config").arg(cfg).arg("--profile").arg("full").current_dir(root).env("ATLAS_HOME", root.join("home")).env("CLAUDE_CONFIG_DIR", root.join("claude")).env("HOME", root).env("USERPROFILE", root).env_remove("ATLAS_CONFIG");
     // The runner's session kind is never inherited by the hook.
     c.env_remove("CLAUDE_CODE_SESSION_ATTENDED").env_remove("CLAUDE_CODE_ENTRYPOINT").env_remove("ATLAS_UNATTENDED");
     c

@@ -20,6 +20,16 @@ use crate::text::Table;
 
 use super::{arg_nonblank, arg_str, opt_bool, opt_str, opt_uint, Answer, Server};
 
+/// Whether a routed `recall` call asks for the project card: no key, lane
+/// or query (an `op` has routed it to another tool already).
+pub(super) fn card_call(args: &Value) -> bool {
+    args.as_object().is_none_or(card_call_map)
+}
+
+fn card_call_map(a: &Map) -> bool {
+    ["key", "lane", "query"].iter().all(|k| a.get(k).is_none_or(Value::is_null))
+}
+
 /// The lowest score a `recall {query}` pointer is listed at (it prints as
 /// `0.1`; below, it matched next to nothing).
 const MIN_POINTER_SCORE: f64 = 0.05;
@@ -297,7 +307,28 @@ impl Server {
         Ok(format!("ok {} v{} sha={}{}\n", written.key, written.seq, &written.sha[..16], if written.changed { "" } else { " (unchanged)" }))
     }
 
+    /// The project card (see [`crate::resume::project_card`]): where the work
+    /// stands, with no transcript read. `None` when nothing is filed or the
+    /// memory store is not configured.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Db`].
+    pub(crate) fn project_card(&mut self) -> Result<Option<String>> {
+        if self.memory.is_none() {
+            return Ok(None);
+        }
+        let m = self.mem()?;
+        let (orch, stale) = (m.settings.orchestrate.clone(), m.settings.question_stale_days);
+        let store = m.store.as_ref().ok_or_else(|| Error::Db("store".into()))?;
+        crate::resume::project_card(store, &orch, &crate::memory::now(), stale)
+    }
+
     fn recall(&mut self, a: &Map) -> Result<String> {
+        // No key, lane or query: the project card, in every profile.
+        if card_call_map(a) {
+            return Ok(self.project_card()?.unwrap_or_else(|| crate::resume::NOTHING_FILED.to_string()));
+        }
         let limit = opt_uint(a, "limit", 8, 200)?;
         let history = opt_bool(a, "history", false)?;
         // A compaction card's chain key (a group's range, a record's part,

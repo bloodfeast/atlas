@@ -68,7 +68,7 @@ fn a_mismatch_and_a_missing_effort_are_denied_with_the_pick_named_and_write_no_r
     // At the pick: allowed, exactly one row, in the log's format.
     let a = launch(&mut h, &f.prompt, "claude-opus-5-5", Some("high"), "t3");
     assert!(a.deny.is_none(), "{a:?}");
-    assert!(a.context.contains("atlas judge (enforced): launch matches the pick"), "{}", a.context);
+    assert!(a.context.is_empty(), "a launch at its pick prints nothing: {}", a.context);
     let r = rows(&f.log);
     assert_eq!(r.len(), 1);
     let r = &r[0];
@@ -150,12 +150,14 @@ fn advisory_mode_is_unchanged_and_writes_no_row() {
     assert!(a.deny.is_none() && a.updated_input.is_none(), "{a:?}");
     assert!(a.context.contains("Classifier: demand score 5 (kind) -> opus, high") && !a.context.contains("enforced"), "{}", a.context);
     assert!(rows(&f.log).is_empty());
-    // A launch that is not a builder's is never judged in enforced mode.
+    // A launch that is not a builder's is judged by its own kind's rule
+    // (TASK-JUDGE 0343, tests/judge_all_kinds.rs): off its pick, denied.
     let f = fx("judge-enf-reviewer", JudgeMode::Enforced, "");
     let mut h = Hooks::open(f.s.clone()).unwrap();
     let p = f.prompt.replace("Kind: builder", "Kind: reviewer");
     let ev = HookEvent { event: "PreToolUse".into(), session_id: "s1".into(), tool_name: "Agent".into(), tool_prompt: p.clone(), tool_input: json!({"prompt": p.as_str(), "model": "haiku"}), tool_use_id: "v1".into(), ..HookEvent::default() };
-    assert!(h.handle(&ev).deny.is_none());
+    let deny = h.handle(&ev).deny.expect("a reviewer off its pick is denied");
+    assert!(deny.contains("the reviewer launch asks haiku/(none)") && deny.contains("the pick is opus/medium"), "{deny}");
     assert!(rows(&f.log).is_empty());
 }
 
@@ -189,4 +191,76 @@ fn the_hook_and_note_judge_share_one_head_score_through_the_cache() {
 fn owed_rows_are_those_with_a_null_outcome() {
     let log = "{\"lane\": \"A\", \"outcome\": {\"gates\": \"pass\"}}\n{\"lane\": \"B\", \"outcome\": null}\n";
     assert_eq!(atlas::judge_enforce::owed(log), ["dogfood row 2 B (outcome owed)"]);
+}
+
+/// a_refused_launch_logs_no_dogfood_row (journal:TASK-JUDGE:0314): a server
+/// holds the row of an admitted launch until its answer is sent; the gate
+/// refusing it on its budget (`answer_lost`) leaves no row.
+#[test]
+fn a_refused_launch_logs_no_dogfood_row() {
+    let f = fx("judge-enf-refused", JudgeMode::Enforced, &routed(1));
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    h.defer_judge_rows();
+    let ev = |id: &str| HookEvent {
+        event: "PreToolUse".into(),
+        session_id: "s1".into(),
+        tool_name: "Agent".into(),
+        tool_prompt: f.prompt.clone(),
+        tool_input: json!({"prompt": f.prompt, "description": "gadget", "model": "opus", "effort": "high", "subagent_type": "builder"}),
+        tool_use_id: id.into(),
+        ..HookEvent::default()
+    };
+    let a = h.handle(&ev("r1"));
+    assert!(a.deny.is_none(), "{a:?}");
+    assert_eq!(rows(&f.log).len(), 1, "held until the answer is sent");
+    h.answer_lost(&ev("r1"));
+    h.answer_won(&ev("r1"));
+    assert_eq!(rows(&f.log).len(), 1, "a refused launch leaves no row");
+    // An admitted one is written when its answer is.
+    assert!(h.handle(&ev("r2")).deny.is_none());
+    assert_eq!(rows(&f.log).len(), 1);
+    h.answer_won(&ev("r2"));
+    assert_eq!(rows(&f.log).len(), 2);
+}
+
+/// a_refused_launch_does_not_move_the_explore_counter: the counter moves with
+/// the row, when the answer is sent, so a refused launch leaves both alone.
+#[test]
+fn a_refused_launch_does_not_move_the_explore_counter() {
+    let f = fx("judge-enf-refused-counter", JudgeMode::Enforced, &routed(1));
+    let counter = f.s.store.parent().unwrap().join("judge-explore.json");
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    h.defer_judge_rows();
+    let ev = |id: &str| HookEvent {
+        event: "PreToolUse".into(),
+        session_id: "s1".into(),
+        tool_name: "Agent".into(),
+        tool_prompt: f.prompt.clone(),
+        tool_input: json!({"prompt": f.prompt, "description": "gadget", "model": "opus", "effort": "high", "subagent_type": "builder"}),
+        tool_use_id: id.into(),
+        ..HookEvent::default()
+    };
+    assert!(h.handle(&ev("c1")).deny.is_none());
+    h.answer_lost(&ev("c1"));
+    h.answer_won(&ev("c1"));
+    assert!(!counter.exists(), "a refused launch did not count");
+    assert!(h.handle(&ev("c2")).deny.is_none());
+    h.answer_won(&ev("c2"));
+    assert!(counter.exists(), "an answered launch counts");
+}
+
+/// the_judge_line_is_its_own_line: an admitted launch's judge line starts the
+/// context or follows a newline, and an empty context gets no leading one.
+#[test]
+fn the_judge_line_is_its_own_line() {
+    let rows = "{\"lane\": \"X\", \"explore\": false, \"brandon_named\": false, \"outcome\": null}\n".repeat(4);
+    let f = fx("judge-enf-line", JudgeMode::Enforced, &rows);
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    // A launch at its pick prints nothing, so use an explore launch.
+    let p = format!("{}\nJudge: explore", f.prompt);
+    let a = launch(&mut h, &p, "opus", Some("medium"), "l1");
+    assert!(a.deny.is_none(), "{a:?}");
+    let at = a.context.find("atlas judge (enforced)").expect("the judge line");
+    assert!(!a.context.starts_with('\n'), "{:?}", a.context);
+    assert!(at == 0 || a.context.as_bytes()[at - 1] == b'\n', "{:?}", a.context);
 }

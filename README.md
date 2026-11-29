@@ -11,7 +11,7 @@ and makes no network calls at query time.
 **You do not need Obsidian.** A vault is any folder of Markdown files; Obsidian is an optional reader for it.
 
 Memory, search and the hooks work whatever language a project is written in. The code index covers Rust, Go,
-TypeScript, JavaScript, Python, C#, Java, Kotlin, WGSL and Protocol Buffers, and any language with a SCIP
+TypeScript, JavaScript, Python, C#, Java, Kotlin, C++, WGSL and Protocol Buffers, and any language with a SCIP
 indexer ([Code index](https://github.com/bloodfeast/atlas/wiki/Code-index)).
 
 ## Install
@@ -46,7 +46,6 @@ what atlas cuts. Measured:
 | Memory questions | 100 of 100 answered, median 506 tokens each, on the 100-question memory eval, at v0.12.0 | on by default | [Headline figures](https://github.com/bloodfeast/atlas/wiki/Token-savings-and-method#headline-figures) |
 | The tool list, in every session | 14 tools in 6,042 bytes (about 1,510 tokens), down from 47 tools and 5,930 tokens; a test holds the budget | always | [Headline figures](https://github.com/bloodfeast/atlas/wiki/Token-savings-and-method#headline-figures) |
 | Recall on each prompt | 1 of 30 off-topic prompts gets a record; about 50 tokens injected per prompt over a 303-prompt replay, at v0.12.0 | `recall.budget_tokens` 600, `recall.cos_floor` 0.53 and `recall.inject_floor` 0.60, the defaults | [Headline figures](https://github.com/bloodfeast/atlas/wiki/Token-savings-and-method#headline-figures) |
-| Subagent start | about 210 tokens against 649 for the default, informing 18 needs against 1 on 30 real launches, at v0.11.0 | `"recall": {"subagent_context": "binding"}`, off by default | [Headline figures](https://github.com/bloodfeast/atlas/wiki/Token-savings-and-method#headline-figures) |
 
 `atlas --token-report` measures your own store the same way, against your Claude Code transcripts from before
 atlas: a summary in about 15 lines, and the full report with `--verbose`.

@@ -59,7 +59,7 @@ extern "system" {
         overlapped: *mut Overlapped,
         routine: *mut c_void,
     ) -> i32;
-    fn GetOverlappedResult(h: Handle, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
+    fn GetOverlappedResult(h: Handle, overlapped: *mut c_void, transferred: *mut u32, wait: i32) -> i32;
     fn CancelIoEx(h: Handle, overlapped: *mut c_void) -> i32;
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
@@ -116,7 +116,7 @@ impl Read {
         let mut got: u32 = 0;
         // SAFETY: `ov` is the `OVERLAPPED` of the read pending on `dir`;
         // waiting (the last argument) returns only once it completed.
-        let ok = unsafe { GetOverlappedResult(self.dir, &mut self.ov, &mut got, 1) };
+        let ok = unsafe { GetOverlappedResult(self.dir, (&mut self.ov as *mut Overlapped).cast(), &mut got, 1) };
         if ok != 0 {
             Ok(got)
         } else {

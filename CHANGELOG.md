@@ -14,6 +14,121 @@ Sections are not written here by hand. Each pull request adds a fragment, `chang
 and section, and `cargo xtask version` folds the pending fragments into one section for the next release, in
 the order above, and sets the version by replaying them in merge order (`changes/README.md`).
 
+## v0.13.0
+
+### Highlights
+
+- **atlas works in more clients.** Clients without hooks (Claude Desktop, claude.ai, Zed) get a `pull` profile, and
+  atlas's hooks now run in GitHub Copilot, OpenCode, Codex and Gemini CLI. `recall` with no arguments answers where
+  the work stands.
+- **C++ joins the code index,** from atlas's own scanner, scip-clang or clangd, with a trust gate on anything that
+  runs a compiler.
+- **The enforced task judge covers reviewers, research and other launches,** and a new memory no longer stalls
+  every hook for 30-47 s.
+
+### Features
+
+- **atlas's hooks run in GitHub Copilot, OpenCode, Codex and Gemini CLI, with any model.** `atlas --hook
+  --client NAME` answers each client in its own hook format. Long tool results become digests, each prompt
+  gets its recall, and the session card and the merge gate work there as in Claude Code. The files under
+  `clients/` are ready to copy: Copilot's hooks file (CLI, VS Code and the app), an OpenCode plugin, and the
+  Codex and Gemini CLI hook settings. The wiki page Other MCP clients shows what works where. Copilot's
+  payloads are replayed by tests and Codex's SessionStart and UserPromptSubmit are verified; the rest follow
+  each client's documentation and are marked untested.
+  Thanks to @serkankose (#29).
+- **C++ in the code index.** C++ files get definitions, kinds and item ranges from atlas's own scanner, with
+  nothing installed. With scip-clang on `PATH` and a `compile_commands.json`, `symbol` gives references and
+  callers too. scip-clang runs the compilers that file names, so it runs only where you allow it:
+  `code.roots[].cpp.trust` is off by default, `"ask"` runs it once you approve the file with
+  `atlas trust cpp ROOT` (asked once at session start, again after it changes), and `"always"` runs it
+  anyway. A compiler inside the repository, or an argument outside what indexing needs, is always refused.
+  Thanks to @serkankose (#30).
+- **atlas's questions come first.** The project, orchestrated-mode and C++ questions now open the first
+  reply, before the task, rather than after a long first turn.
+  Thanks to @serkankose (#30).
+- **atlas tells you when it has stopped.** If every atlas server of a Claude Code session has exited, or a `/clear` after a plugin update dropped it, the next prompt says so once: run `/mcp`, or restart with `claude --continue`. Before, every hook failed silently.
+  Thanks to @serkankose (#32).
+- **Hooks other than the per-call ones are command hooks that hand their event to the session's own server.** PreToolUse and PostToolUse, which fire on every tool call, stay `mcp_tool` hooks: no process per tool call (a command hook costs about 90 ms an event on Windows). The other events are `atlas --hook`. A subagent's brief, the caps, a launch's dogfood row, a compaction card and what was already said stay in one process across the two, on Linux, macOS and Windows (a Unix socket, a named pipe on Windows that only the user's own account can open). When the server cannot be reached, the hook runs in its own process. Only atlas processes started below the session's own Claude Code may send events to the server. Where how Claude Code starts a hook was measured (Linux and Windows), `atlas --hook` run through a shell below it, such as from the Bash tool, does nothing and says so, and the server drops its event; other clients' hooks (Copilot, Gemini CLI, opencode, Codex) are never judged that way. This stops an accidental run; a deliberate `exec atlas --hook` from the Bash tool looks like a hook on both, an exposure the `mcp_tool` hooks did not have. On Windows the hook writes only to a pipe its own account owns. A hand-installed setup whose hooks are all `mcp_tool` or all command hooks is named per event by `atlas doctor` and the session's first prompt, not rewritten.
+  Thanks to @serkankose (#32).
+- **On macOS a hook reads its Claude Code by process, not by a `ps` of the whole table.** The lineage walk reads each ancestor by pid (the parent from `sysctl(KERN_PROC_PID)`, the name from argv[0] via `KERN_PROCARGS2`), so a warm command hook costs about 4 ms an event instead of about 110 ms.
+  Thanks to @serkankose (#32).
+- **A pull profile for clients without hooks.** Claude Desktop, claude.ai, Zed and any client atlas does not know
+  now get the `pull` profile: `recall`, `remember` and `journal` describe when to call them, `hook` is left out of
+  the tool list (a model's call of it is refused), `journal` files to `inbox:<client>` without a lane, and the
+  project card comes with a conversation's first answer where atlas can tell conversations apart (a Codex
+  session, or a Claude Code process); Claude Desktop, claude.ai and Zed send no such key, so they get a one-line
+  pointer to `recall` at the end of every answer instead of the card. Claude Code and Codex keep today's surface (`full`)
+  byte for byte. Choose with `atlas --profile full|pull|slim`, `ATLAS_PROFILE`, or `profiles.by_client` in
+  atlas.json; `atlas doctor` and the server log say which was chosen.
+- **`recall` with no arguments answers where the work stands.** The project card (live lanes, open questions,
+  the queue, the newest handoffs) in every profile, instead of an error.
+- **Repeat answers are never compared across conversations.** A client that runs one server for many chats no
+  longer gets `unchanged since call #N` pointing at another chat's answer: repeats are compared per hooked agent,
+  per `_meta` session (Codex), per process for Claude Code and Codex, and not at all otherwise.
+- **C++ definitions from clangd when scip-clang does not run.** A C++ unit is indexed by scip-clang when it is
+  found and the root's `cpp.trust` allows it; otherwise by clangd, when installed, for definitions, kinds and
+  item ranges; otherwise by atlas's scanner. clangd reads the same `compile_commands.json`, so the same
+  `cpp.trust` gate holds it back, and it is started with no `.clangd` config, no background index and no
+  `--query-driver`, so it starts no compiler. The gate refuses a database that names a network or device
+  path before any filesystem call (one classifier: only a relative path, a drive path or a `/` path that is
+  no `//`, `/\` or `/??/` is plain, so `\\host\share`, `\??\`, `\Device\`, `//host` and every other spelling
+  are refused, in any value of a flag, `=`-nested ones included; the gate covers the database, not source
+  text, so a `#include "//host/share/x.h"` in a source file can still reach the network when clangd on
+  Windows opens it; a `command` entry is split by the host's rules, the ones clangd and scip-clang use
+  there (readers built natively for the host, LLVM 15 to 19; a Cygwin-built reader on Windows uses the GNU
+  rules): LLVM's `TokenizeWindowsCommandLine` on Windows (backslashes literal except a run before `"`: 2n give
+  n and the `"` quotes, 2n+1 give n and a literal `"`; `""` inside quotes is one `"`), clang's GNU-style
+  parser elsewhere (a backslash escapes the next character, inside double quotes too), so CMake's native
+  Windows paths are read; a control character, an unterminated quote, a trailing lone backslash off Windows
+  or an empty word refuses the entry, and the refusal names which), and one whose flags write a file at a
+  path the database chooses (`-gsplit-dwarf`, `-gen-reproducer`, `-MF`, `-MD`, `-MMD`, `-MJ`, `-fmodules-cache-path=`, `-ftime-trace`, profile and
+  dump flags; `-o` only as a relative path below the entry's folder). clangd was exercised only with a
+  scripted language server, not a real one. The unit's note names the one that served it.
+- **The enforced task judge covers every agent kind.** The launch hook now scores, checks and logs reviewer,
+  research and other launches as well as builders, with a `kind` field on every dogfood row (a row without one
+  reads as a builder's). A reviewer or research launch is held to its pick; an `other` launch is logged and never
+  denied for its pair; a launch with no pick is admitted and logged with the reason. The explore cadence, the
+  climb and the counter stay builders' (a non-builder row never counts, on every path, including a row held
+  until the answer is sent and a launch with no log), and an owed outcome on the compaction card names the kind
+  (an `other` row has no outcome and is never owed). `note op=judge` takes an optional `isolation` and reports
+  the pick the hook enforces for every kind.
+- **A reviewer whose brief is `BRIEF_REVIEW_*.md` is scored.** The judge no longer answers "the prompt names no
+  brief file" for it. The brief is chosen by kind: a reviewer prefers its `BRIEF_REVIEW*.md`, a builder is scored
+  on a non-review brief only (naming only a review brief fails `require_brief`), other kinds prefer a non-review
+  brief.
+- **Launches with no pick are held to Brandon's-call tiers; guessed kinds are gone.** A reviewer, research or
+  other launch with no pick at `xhigh` or `max` effort needs `Judge: brandon-named`. A fork, an Explore or Plan
+  agent with no `Kind:` line, and a launch whose description says "review" are `other` and never denied for a
+  pair; the description is no longer read as a kind.
+- **A launch at its pick prints nothing.** The enforced judge says nothing when a launch matches its pick, for every
+  kind (the builder's match line is gone too); the dogfood row is still logged. Denies, explore, climb, continue and
+  Brandon's-call notices keep their text. A reviewer, research or other launch at `xhigh` or `max` effort that passes
+  no model is now held to the Brandon's-call check too.
+
+### Fixes
+
+- **`atlas` started through a link now finds its binary.** A link to the plugin's `bin/atlas`, such as
+  `~/.local/bin/atlas`, said the release had no prebuilt binary for the machine: the launcher looked beside the
+  link. It now follows the link first.
+  Thanks to @serkankose (#29).
+- **A new memory no longer stalls every hook for 30-47 s.** Writing a memory file rescanned its source and
+  rebuilt the memory tree on the one thread that answers hooks, so each event queued behind it and the gate
+  refused launches on its budget. The re-index of an edited note now runs on its own thread with its own index
+  store, started with the server (it opens its store and loads the tree encoder at start-up, and finishes what is
+  queued when the server shuts down). Paths sent twice are indexed once; a failure still lands in the miss log.
+  The tree's text vectors are cached in the memory store by text hash, under the key of the encoder that made
+  them (a failed model load is never cached under the model's key), and rows for edited or removed memories are
+  pruned, so a rebuild after one new memory embeds that memory only. A queued event's `hook_gate` reason names
+  the worker's step (`after/reindex`). A launch the gate refuses on its budget no longer leaves a dogfood row
+  or moves the explore counter.
+- **A memory tree never mixes two encoders' vectors, and a hook panic no longer stalls the hooks behind it.**
+  When the configured model failed to load (a lock, low memory) while its cached vectors were still on file,
+  a rebuild placed new memories with lexical vectors against cached model ones; the tree now uses one encoder's
+  vectors throughout. A panic in hook code no longer waits for queued note re-indexes before the next hook is
+  answered, and notes written after the panic are re-indexed again. A fresh server no longer rebuilds a memory
+  tree an earlier run left settled on its first read, unless the tree's hub files changed since (a deleted or
+  edited hub is rebuilt).
+
 ## v0.12.0
 
 ### Highlights

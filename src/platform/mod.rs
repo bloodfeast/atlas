@@ -276,6 +276,80 @@ pub(crate) mod process {
             out
         }
 
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, name: *mut u16, len: *mut u32) -> i32;
+        }
+
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryInformationProcess(h: *mut c_void, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+        }
+
+        /// `PROCESS_BASIC_INFORMATION`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct BasicInfo {
+            exit: isize,
+            peb: usize,
+            affinity: usize,
+            priority: isize,
+            pid: usize,
+            parent: usize,
+        }
+
+        /// (parent pid, executable name) of process `pid`, read from the
+        /// process itself: `None` when it cannot be opened or read.
+        fn row(pid: u32) -> Option<(u32, String)> {
+            // SAFETY: the handle is checked and closed once; `info` and the
+            // name buffer live across the calls and are passed with their
+            // sizes; the name is read up to the length the call returned.
+            unsafe {
+                let h = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+                if h.is_null() {
+                    return None;
+                }
+                let mut info = BasicInfo::default();
+                let mut ret = 0u32;
+                let status = NtQueryInformationProcess(h, 0, std::ptr::addr_of_mut!(info).cast(), std::mem::size_of::<BasicInfo>() as u32, &mut ret);
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let named = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+                CloseHandle(h);
+                if status != 0 || named == 0 {
+                    return None;
+                }
+                let path = String::from_utf16_lossy(&buf[..len as usize]);
+                let mut name = path.rsplit('\\').next().unwrap_or("").to_string();
+                // A running binary that was updated is renamed aside
+                // (`claude.exe.old.<stamp>`, as is atlas's own): the name it
+                // ran under is the part to `.exe`, as a snapshot names it.
+                if let Some(i) = name.to_ascii_lowercase().find(".exe.") {
+                    name.truncate(i + 4);
+                }
+                Some((info.parent as u32, name))
+            }
+        }
+
+        /// `pid` and up to `depth` of its ancestors, nearest first, each read
+        /// from its own process: a hook pays this at every event, and a
+        /// snapshot of every process on the machine costs 15 ms or more.
+        /// `None` when `pid` itself cannot be read; the walk ends at an
+        /// ancestor that cannot be.
+        pub(crate) fn lineage(pid: u32, depth: usize) -> Option<Vec<(u32, u32, String)>> {
+            let mut out: Vec<(u32, u32, String)> = Vec::new();
+            let mut at = pid;
+            for _ in 0..=depth {
+                let Some((parent, name)) = row(at) else { break };
+                out.push((at, parent, name));
+                if parent <= 1 || parent == at {
+                    break;
+                }
+                at = parent;
+            }
+            (!out.is_empty()).then_some(out)
+        }
+
         /// Priority is set at creation on Windows (`BELOW_NORMAL_PRIORITY_CLASS`).
         pub(crate) fn lower_priority(_pid: u32) {}
 
@@ -531,18 +605,26 @@ pub(crate) mod process {
     /// Every process as (pid, parent pid, executable name), from `/proc`.
     #[cfg(target_os = "linux")]
     fn processes() -> Vec<(u32, u32, String)> {
-        let mut out = Vec::new();
-        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-            // `stat` is "pid (comm) state ppid ...": comm may hold spaces
-            // and parentheses, so split at the last ')'.
-            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
-            let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { continue };
-            let name = stat[open + 1..close].to_string();
-            let ppid = stat[close + 1..].split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-            out.push((pid, ppid, name));
-        }
-        out
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()))
+            .filter_map(stat_row)
+            .collect()
+    }
+
+    /// One process's (pid, parent pid, executable name), from
+    /// `/proc/<pid>/stat`; `None` when it cannot be read.
+    #[cfg(target_os = "linux")]
+    fn stat_row(pid: u32) -> Option<(u32, u32, String)> {
+        // `stat` is "pid (comm) state ppid ...": comm may hold spaces
+        // and parentheses, so split at the last ')'.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+        let name = stat[open + 1..close].to_string();
+        let ppid = stat[close + 1..].split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        Some((pid, ppid, name))
     }
 
     /// Every process as (pid, parent pid, executable name), from `ps`
@@ -561,6 +643,81 @@ pub(crate) mod process {
                 Some((pid, ppid, comm.rsplit('/').next().unwrap_or("").to_string()))
             })
             .collect()
+    }
+
+    /// One process's (pid, parent pid, executable name) the way `ps -o
+    /// pid=,ppid=,comm=` reads it: the parent from `sysctl(KERN_PROC_PID)`
+    /// (any user's process), the name from argv[0] (`KERN_PROCARGS2`; Claude
+    /// Code's binary is `versions/<n>` but its argv[0] is `claude`), else
+    /// `p_comm` (another user's process). `None` when it cannot be read. A
+    /// hook's [`lineage`] reads a few of these instead of spawning `ps`
+    /// (about 50 ms for the whole table).
+    #[cfg(target_os = "macos")]
+    fn bsd_row(pid: u32) -> Option<(u32, u32, String)> {
+        extern "C" {
+            fn sysctl(name: *mut i32, namelen: u32, oldp: *mut std::ffi::c_void, oldlenp: *mut usize, newp: *mut std::ffi::c_void, newlen: usize) -> i32;
+        }
+        const CTL_KERN: i32 = 1;
+        const KERN_PROC: i32 = 14;
+        const KERN_PROC_PID: i32 = 1;
+        const KERN_PROCARGS2: i32 = 49;
+        // struct kinfo_proc (64-bit): 648 bytes; kp_proc.p_comm[17] at 243,
+        // kp_eproc.e_ppid at 560.
+        const KINFO: usize = 648;
+        const COMM: usize = 243;
+        const PPID: usize = 560;
+        let p = i32::try_from(pid).ok()?;
+        let read = |mib: &mut [i32], buf: &mut [u8]| -> Option<usize> {
+            let mut len = buf.len();
+            // SAFETY: `mib` and `buf` are live for the call; the kernel
+            // writes at most `len` bytes into `buf` and stores the count.
+            let r = unsafe { sysctl(mib.as_mut_ptr(), mib.len() as u32, buf.as_mut_ptr().cast(), &raw mut len, std::ptr::null_mut(), 0) };
+            (r == 0).then_some(len)
+        };
+        let mut info = [0u8; KINFO];
+        if read(&mut [CTL_KERN, KERN_PROC, KERN_PROC_PID, p], &mut info)? != KINFO {
+            return None;
+        }
+        let ppid = i32::from_ne_bytes(info[PPID..PPID + 4].try_into().ok()?);
+        let comm = &info[COMM..COMM + 17];
+        let comm = String::from_utf8_lossy(&comm[..comm.iter().position(|&c| c == 0).unwrap_or(17)]).into_owned();
+        // argc, the exec path, NUL padding, then argv[0]. With argc 0 there
+        // is no argv[0] (the next string is the environment), so p_comm.
+        // Sized from KERN_ARGMAX (1 MiB on macOS): a buffer short of argv
+        // plus the environment fails with ENOMEM, which would drop Claude
+        // Code's argv[0] and refuse its hooks.
+        static ARGMAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let argmax = *ARGMAX.get_or_init(|| {
+            const KERN_ARGMAX: i32 = 8;
+            let mut v = [0u8; 4];
+            read(&mut [CTL_KERN, KERN_ARGMAX], &mut v)
+                .filter(|&n| n == 4)
+                .and_then(|_| usize::try_from(i32::from_ne_bytes(v)).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(1 << 20)
+        });
+        let mut args = vec![0u8; argmax];
+        let argv0 = read(&mut [CTL_KERN, KERN_PROCARGS2, p], &mut args).and_then(|n| {
+            let argc = i32::from_ne_bytes(args.get(..4)?.try_into().ok()?);
+            if argc < 1 {
+                return None;
+            }
+            let rest = args.get(4..n)?;
+            let path_end = rest.iter().position(|&c| c == 0)?;
+            let rest = &rest[path_end..];
+            let start = rest.iter().position(|&c| c != 0)?;
+            let rest = &rest[start..];
+            let a = &rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())];
+            (!a.is_empty()).then(|| String::from_utf8_lossy(a).into_owned())
+        });
+        // The pid could be reused between the two reads: keep argv[0] only
+        // if the process still has the start time (kp_proc's first 16
+        // bytes, p_starttime) the first read gave.
+        let mut again = [0u8; KINFO];
+        let same = read(&mut [CTL_KERN, KERN_PROC, KERN_PROC_PID, p], &mut again) == Some(KINFO) && again[..16] == info[..16];
+        let argv0 = argv0.filter(|_| same);
+        let name = argv0.as_deref().map_or(comm.as_str(), |a| a.rsplit('/').next().unwrap_or(a)).to_string();
+        Some((pid, u32::try_from(ppid).unwrap_or(0), name))
     }
 
     #[cfg(windows)]
@@ -601,6 +758,70 @@ pub(crate) mod process {
     pub(crate) fn table() -> Vec<(u32, u32, String)> {
         processes()
     }
+
+    /// `pid` and up to `depth` of its ancestors, nearest first, as rows of
+    /// [`table`]. On Linux and macOS only their own entries are read: a hook
+    /// pays this at every event, and reading the whole table costs time
+    /// for every process on the machine.
+    pub(crate) fn lineage(pid: u32, depth: usize) -> Vec<(u32, u32, String)> {
+        #[cfg(target_os = "linux")]
+        {
+            std::iter::successors(stat_row(pid), |r| (r.1 > 1).then(|| stat_row(r.1)).flatten()).take(depth + 1).collect()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::iter::successors(bsd_row(pid), |r| (r.1 > 1).then(|| bsd_row(r.1)).flatten()).take(depth + 1).collect()
+        }
+        #[cfg(windows)]
+        if let Some(rows) = sys::lineage(pid, depth) {
+            return rows;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let procs = processes();
+            let row = |p: u32| procs.iter().find(|r| r.0 == p).cloned();
+            std::iter::successors(row(pid), |r| (r.1 > 1).then(|| row(r.1)).flatten()).take(depth + 1).collect()
+        }
+    }
+
+    /// How Claude Code starts a command hook on a system, as far as it has
+    /// been measured there ([`crate::server_check::origin`] reads it).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HookRunner {
+        /// The hook is Claude Code's own child, or the child of a `sh -c`
+        /// of Claude Code's that did not exec its one command.
+        // Named only by the systems measured so far.
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        Direct,
+        /// Windows: Claude Code runs a command hook as Git Bash's
+        /// `bin\bash.exe -c "<command>"`, which starts `usr\bin\bash.exe -c`,
+        /// which runs the command: the plugin's `bin/atlas` script under
+        /// `sh`, which starts `atlas.exe` (MSYS2's exec keeps each shell as
+        /// the parent). The hook is below at most two `bash` (one where
+        /// Claude Code is pointed at `usr\bin\bash.exe`) and the launcher's
+        /// `sh`, nothing else; a Bash tool call adds the tool's own
+        /// subshell, a third `bash` at least.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        GitBash,
+        /// Not measured on this system, so a hook's ancestors are not
+        /// judged.
+        #[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+        Unmeasured,
+    }
+
+    /// This system's [`HookRunner`]. Linux was measured with Claude Code
+    /// 2.1.330: a hook's parent is Claude Code, a Bash tool call's is the
+    /// tool's shell. Measure another system before naming it here.
+    #[cfg(target_os = "linux")]
+    pub const HOOK_RUNNER: HookRunner = HookRunner::Direct;
+    /// This system's [`HookRunner`], measured on Windows 10 with Claude Code
+    /// 2.1.332 and Git for Windows' bash 5.2.26 (#446 review S-A): see
+    /// [`HookRunner::GitBash`].
+    #[cfg(windows)]
+    pub const HOOK_RUNNER: HookRunner = HookRunner::GitBash;
+    /// This system's [`HookRunner`]: not measured yet.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub const HOOK_RUNNER: HookRunner = HookRunner::Unmeasured;
 
     /// This process's parent pid, when it can be read.
     pub(crate) fn parent() -> Option<u32> {
@@ -865,6 +1086,45 @@ pub(crate) mod process {
             if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
                 let me = std::process::id();
                 assert!(processes().iter().any(|p| p.0 == me));
+            }
+        }
+
+        /// A process whose argv plus environment passes 64 KiB still gives
+        /// its argv[0], not p_comm (the buffer is KERN_ARGMAX).
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_large_environment_still_gives_argv0() {
+            use std::os::unix::process::CommandExt;
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg0("argv0-marker")
+                .arg("5")
+                .env("ATLAS_BIG_ENV", "x".repeat(200 * 1024))
+                .spawn()
+                .unwrap();
+            let row = super::bsd_row(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(row.map(|r| r.2).as_deref(), Some("argv0-marker"));
+        }
+
+        #[test]
+        fn the_lineage_is_the_walk_up_the_whole_table() {
+            if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+                let me = std::process::id();
+                let line = lineage(me, 8);
+                let procs = processes();
+                let mut want = Vec::new();
+                let mut pid = me;
+                while let Some(r) = procs.iter().find(|r| r.0 == pid).filter(|_| want.len() < 9) {
+                    want.push(r.clone());
+                    if r.1 <= 1 {
+                        break;
+                    }
+                    pid = r.1;
+                }
+                assert!(line.len() >= 2, "{line:?}");
+                assert_eq!(line, want);
+                assert_eq!(lineage(me, 0), want[..1]);
             }
         }
     }

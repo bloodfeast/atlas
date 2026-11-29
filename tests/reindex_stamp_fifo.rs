@@ -3,7 +3,11 @@
 //! between the two: opening it to write blocks until `reindex_file` opens it
 //! to read, which it does after its stamp, so the write (and the pipe's mtime)
 //! comes after the stamp. With the stamp taken after the read, the file would
-//! pass as indexed. Linux only: there a write to a pipe sets its mtime.
+//! pass as indexed. The writer sets the pipe's mtime itself, still holding
+//! the pipe open so the read has not ended: the mtime a pipe write sets does
+//! not show on overlayfs (a container's `/tmp`), where stat reads the upper
+//! inode, and elsewhere it comes from the kernel's coarse clock, a few ms
+//! behind `SystemTime::now()`. Linux only, for `mkfifo`.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -11,7 +15,7 @@ mod common;
 use std::fs;
 use std::io::Write;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use atlas::code::{self, CodeSetup};
 use atlas::code_index::{self, RustSource};
@@ -32,6 +36,7 @@ fn a_file_written_during_the_reindex_read_is_not_taken_as_indexed() {
             root: root.clone(),
             build_scripts: false,
             scip: Default::default(),
+            cpp: Default::default(),
             exclude: Vec::new(),
         }],
         debounce_s: Some(0),
@@ -49,6 +54,8 @@ fn a_file_written_during_the_reindex_read_is_not_taken_as_indexed() {
     // Past the stamp's millisecond: the compare is a strict `>`.
     std::thread::sleep(Duration::from_millis(5));
     w.write_all(b"pub fn piped() {}\n").unwrap();
+    // Before the close: the read is still waiting for its end of file.
+    w.set_modified(SystemTime::now()).unwrap();
     drop(w);
     assert!(matches!(reader.join().unwrap(), code::Reindexed::Rows(_)));
     let conn = atlas::db::Connection::open(&db).unwrap();

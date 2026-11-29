@@ -645,6 +645,8 @@ fn the_first_session_in_a_project_offers_it_once_and_add_project_indexes_it() {
     // The first session there: one line, asking, until it is answered.
     let first = session_start(&h, &proj);
     assert!(first.contains("this project (Demo App) is not indexed") && first.contains("atlas settings add-project"), "{first}");
+    // Asked first, not after the task: a long first turn would bury it.
+    assert!(first.contains("Start your first reply with this question, in one line, whatever the task, then do the task"), "{first}");
     assert!(session_start(&h, &proj).contains("this project"), "unanswered, so it returns");
     // A home folder is never offered.
     assert!(!session_start(&h, h.t.path()).contains("this project"));
@@ -685,6 +687,25 @@ fn add_project_makes_a_go_module_a_code_root() {
     assert!(ok, "{text}");
     let c = atlas::config::Config::load(&h.config()).unwrap();
     assert_eq!(c.code.as_ref().unwrap().roots.len(), 1, "{text}");
+}
+
+/// A folder with C++ gets a code root whose C++ is asked about
+/// (`cpp.trust` "ask"); one without keeps the default, off.
+#[test]
+fn add_project_asks_about_a_folders_cpp() {
+    let h = Home::new("cs-project-cpp");
+    let proj = h.t.path().join("work").join("chaos");
+    write(&proj.join("README.md"), "# Chaos\n");
+    write(&proj.join("Main.cpp"), "int main() { return 0; }\n");
+    let (ok, text) = h.run(&["add-project", &proj.to_string_lossy()]);
+    assert!(ok, "{text}");
+    let go = h.t.path().join("work").join("payments");
+    write(&go.join("go.mod"), "module example.com/payments\n\ngo 1.22\n");
+    let (ok, text) = h.run(&["add-project", &go.to_string_lossy()]);
+    assert!(ok, "{text}");
+    let c = atlas::config::Config::load(&h.config()).unwrap();
+    let trust: Vec<(&str, atlas::config::CppTrust)> = c.code.as_ref().unwrap().roots.iter().map(|r| (r.name.as_str(), r.cpp)).collect();
+    assert_eq!(trust, [("chaos-code", atlas::config::CppTrust::Ask), ("payments-code", atlas::config::CppTrust::Off)]);
 }
 
 #[test]
@@ -1207,7 +1228,7 @@ fn the_first_session_offers_orchestrated_mode_once() {
     assert!(ok);
     let p = h.paths();
     let line = cs::orchestrate_line(&p).unwrap();
-    for w in ["In your first reply, whatever the task, ask the user whether to work in orchestrated mode", "--yes --mode MODE --fresh auto|ask", "--compile N --gpu N --builders N --reviewers N --research N", "from this machine's cores", "--handoff N --limit N", "285k and 450k", "atlas settings orchestrate --no", "or no user to ask, run nothing"] {
+    for w in ["Start your first reply by asking whether to work in orchestrated mode, then do the task", "--yes --mode MODE --fresh auto|ask", "--compile N --gpu N --builders N --reviewers N --research N", "from this machine's cores", "--handoff N --limit N", "285k and 450k", "atlas settings orchestrate --no", "or no user to ask, run nothing"] {
         assert!(line.contains(w), "{w}: {line}");
     }
     assert!(!line.contains("2, 2, 1"), "the line names the rule, not numbers: {line}");
@@ -1229,10 +1250,11 @@ fn the_first_session_offers_orchestrated_mode_once() {
     assert_eq!(cs::orchestrate_line(&h3.paths()), None);
 }
 
-/// The live hook drift check (journal ATLAS-V03:0137, review 0141): the
-/// atlas hooks of a user's settings.json are compared with hooks/hooks.json
-/// per event (an event with no atlas hook, and the input fields of an
-/// mcp_tool hook), by `atlas doctor` and at a session's first prompt.
+/// The live hook drift check: the atlas hooks of a user's settings.json are
+/// compared with hooks/hooks.json per event (an event with no atlas hook, an
+/// mcp_tool hook where the plugin runs `atlas --hook`, an atlas hook on an
+/// event the plugin does not hook), by `atlas doctor` and at a session's
+/// first prompt.
 #[test]
 fn live_atlas_hooks_are_checked_against_hooks_json() {
     use atlas::hooks::{HookEvent, Hooks};
@@ -1240,26 +1262,40 @@ fn live_atlas_hooks_are_checked_against_hooks_json() {
     let plugin = json::parse(cs::PLUGIN_HOOKS).unwrap();
     assert_eq!(cs::hook_drift(&plugin), Vec::<String>::new());
     assert_eq!(cs::hook_drift(&json::parse(r#"{"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "node x.js"}]}]}}"#).unwrap()), Vec::<String>::new());
-    // A hand-installed setup: the plugin's hooks under the
-    // server name `atlas`, SessionStart as the installed binary's command hook.
-    let same = cs::PLUGIN_HOOKS.replace("plugin:atlas:atlas", "atlas").replace(r#""\"${CLAUDE_PLUGIN_ROOT}/bin/atlas\" --hook""#, r#""\"/opt/atlas/bin/atlas\" --hook""#);
-    assert!(same.contains("/opt/atlas/bin/atlas"), "{same}");
+    // A hand-installed setup: the plugin's hooks as the installed binary's
+    // command hooks.
+    let same = cs::PLUGIN_HOOKS.replace(r#""\"${CLAUDE_PLUGIN_ROOT}/bin/atlas\" --hook""#, r#""\"/opt/atlas/bin/atlas\" --hook""#);
+    assert!(same.contains("/opt/atlas/bin/atlas") && !same.contains("CLAUDE_PLUGIN_ROOT"), "{same}");
     assert_eq!(cs::hook_drift(&json::parse(&same).unwrap()), Vec::<String>::new());
-    // Before: four mcp_tool events only, PreToolUse without tool_use_id and
-    // cwd, and a PreCompact field the plugin does not send.
+    // Before: three events not hooked, and two as an earlier release's
+    // mcp_tool hooks.
+    let mcp = |event: &str| json::parse(&format!(r#"[{{"hooks": [{{"type": "mcp_tool", "server": "atlas", "tool": "hook", "input": {{"event": "{event}", "session_id": "${{session_id}}"}}}}]}}]"#)).unwrap();
     let mut before = json::parse(&same).unwrap();
     if let Some(h) = before["hooks"].as_object_mut() {
         for e in ["SessionStart", "SubagentStop", "PostToolUse"] {
             h.remove(e);
         }
+        for e in ["UserPromptSubmit", "PreCompact"] {
+            h.insert(e.into(), mcp(e));
+        }
     }
-    let before = before
-        .to_string()
-        .replace(r#""tool_use_id":"${tool_use_id}","#, "")
-        .replace(r#""cwd":"${cwd}","#, "")
-        .replace(r#""trigger":"${trigger}","#, r#""trigger":"${trigger}","source":"${source}","#);
-    let want = ["SessionStart: no atlas hook", "SubagentStop: no atlas hook", "PreToolUse: missing cwd, tool_use_id", "PostToolUse: no atlas hook", "PreCompact: extra source"];
+    let before = before.to_string();
+    let finding = "an mcp_tool hook, where hooks/hooks.json runs `atlas --hook`; Claude Code reports an error for an mcp_tool hook on every event while atlas's server is not connected";
+    let want = ["SessionStart: no atlas hook".to_string(), format!("UserPromptSubmit: {finding}"), "SubagentStop: no atlas hook".into(), "PostToolUse: no atlas hook".into(), format!("PreCompact: {finding}")];
     assert_eq!(cs::hook_drift(&json::parse(&before).unwrap()), want, "{before}");
+    // An mcp_tool hook beside the command hook is said too.
+    let mut both = json::parse(&same).unwrap();
+    let extra = mcp("Stop")[0]["hooks"][0].clone();
+    if let Some(groups) = both["hooks"]["Stop"].as_array_mut() {
+        groups.push(json::parse(&format!(r#"{{"hooks": [{extra}]}}"#)).unwrap());
+    }
+    assert_eq!(cs::hook_drift(&both), [format!("Stop: {finding}")]);
+    // A non-atlas mcp_tool hook is not atlas's.
+    let mut other = json::parse(&same).unwrap();
+    if let Some(groups) = other["hooks"]["Stop"].as_array_mut() {
+        groups.push(json::parse(r#"{"hooks": [{"type": "mcp_tool", "server": "other", "tool": "hook", "input": {}}]}"#).unwrap());
+    }
+    assert_eq!(cs::hook_drift(&other), Vec::<String>::new());
     // An atlas hook on an event the plugin does not hook.
     let mut odd = json::parse(&same).unwrap();
     let stop = odd["hooks"]["SubagentStop"].clone();
@@ -1267,26 +1303,6 @@ fn live_atlas_hooks_are_checked_against_hooks_json() {
         h.insert("Notification".into(), stop);
     }
     assert_eq!(cs::hook_drift(&odd), ["Notification: an atlas hook on an event hooks/hooks.json does not hook"]);
-    // A legacy setup routing a recalling event to `atlas --hook` reloads the
-    // model per prompt; a command hook on another event is not said.
-    let mut legacy = json::parse(&same).unwrap();
-    let command = legacy["hooks"]["SessionStart"].clone();
-    if let Some(h) = legacy["hooks"].as_object_mut() {
-        h.insert("UserPromptSubmit".into(), command.clone());
-        h.insert("PreCompact".into(), command.clone());
-    }
-    let finding = "a command hook starts a new process per event that reloads the model and record vectors; use the mcp_tool hook";
-    assert_eq!(cs::hook_drift(&legacy), [format!("UserPromptSubmit: {finding}")]);
-    // SubagentStart recalls too: said on its own, and beside UserPromptSubmit.
-    let mut sub = json::parse(&same).unwrap();
-    if let Some(h) = sub["hooks"].as_object_mut() {
-        h.insert("SubagentStart".into(), command.clone());
-    }
-    assert_eq!(cs::hook_drift(&sub), [format!("SubagentStart: {finding}")]);
-    if let Some(h) = legacy["hooks"].as_object_mut() {
-        h.insert("SubagentStart".into(), command);
-    }
-    assert_eq!(cs::hook_drift(&legacy), [format!("UserPromptSubmit: {finding}"), format!("SubagentStart: {finding}")]);
 
     let h = Home::new("cs-drift");
     let doctor = || {
@@ -1298,7 +1314,7 @@ fn live_atlas_hooks_are_checked_against_hooks_json() {
     assert!(ok && out.contains("match hooks/hooks.json"), "{out}");
     std::fs::write(h.settings(), &before).unwrap();
     let (ok, out) = doctor();
-    assert!(!ok && want.iter().all(|w| out.contains(w)), "{out}");
+    assert!(!ok && want.iter().all(|w| out.contains(w.as_str())), "{out}");
 
     // A session's first prompt carries the warning; later prompts do not;
     // a new session hears it again.
@@ -1307,69 +1323,57 @@ fn live_atlas_hooks_are_checked_against_hooks_json() {
     hooks.set_offer_paths(Some(h.paths()));
     let prompt = |hooks: &mut Hooks, session: &str| hooks.handle(&HookEvent { event: "UserPromptSubmit".into(), session_id: session.into(), prompt: "what next?".into(), ..HookEvent::default() }).context;
     let first = prompt(&mut hooks, "s1");
-    assert!(first.contains("differ from the plugin's hooks/hooks.json (SessionStart: no atlas hook; SubagentStop: no atlas hook;"), "{first}");
+    assert!(first.contains("differ from the plugin's hooks/hooks.json (SessionStart: no atlas hook; UserPromptSubmit: an mcp_tool hook"), "{first}");
     assert!(!prompt(&mut hooks, "s1").contains("hooks/hooks.json"));
     assert!(prompt(&mut hooks, "s2").contains("hooks/hooks.json"));
     std::fs::write(h.settings(), &same).unwrap();
     assert!(!prompt(&mut hooks, "s3").contains("hooks/hooks.json"));
 }
 
-/// A legacy setup that routes every atlas hook to `atlas --hook` starts a
-/// new process per prompt, so a prompt cannot tell the drift once: no prompt
-/// tells it, and a new or cleared session's SessionStart tells it once. A
-/// resident setup (an mcp_tool UserPromptSubmit) still hears it at the first
-/// prompt only, and not at SessionStart as well.
+/// Where the drift is told in a setup of command hooks. Off Windows,
+/// `atlas --hook` hands each event to the session's server, which tells it at
+/// the first prompt, so SessionStart (run in its own process) does not. On
+/// Windows every `atlas --hook` is a new process, so no prompt can tell it
+/// once, and a new or cleared session's SessionStart tells it instead.
 #[test]
-fn a_command_hook_setup_hears_the_drift_once_at_session_start() {
+fn a_command_hook_setup_hears_the_drift_once() {
     use atlas::hooks::{HookEvent, Hooks};
     let h = Home::new("cs-drift-command");
-    let same = cs::PLUGIN_HOOKS.replace("plugin:atlas:atlas", "atlas").replace(r#""\"${CLAUDE_PLUGIN_ROOT}/bin/atlas\" --hook""#, r#""\"/opt/atlas/bin/atlas\" --hook""#);
-    let mut legacy = json::parse(&same).unwrap();
-    let command = legacy["hooks"]["SessionStart"].clone();
-    if let Some(hooks) = legacy["hooks"].as_object_mut() {
-        let events: Vec<String> = hooks.keys().cloned().collect();
-        for e in events {
-            hooks.insert(e, command.clone());
-        }
+    let same = cs::PLUGIN_HOOKS.replace(r#""\"${CLAUDE_PLUGIN_ROOT}/bin/atlas\" --hook""#, r#""\"/opt/atlas/bin/atlas\" --hook""#);
+    let mut drifted = json::parse(&same).unwrap();
+    if let Some(hooks) = drifted["hooks"].as_object_mut() {
+        hooks.remove("SubagentStop");
     }
-    std::fs::write(h.settings(), legacy.to_string()).unwrap();
+    std::fs::write(h.settings(), drifted.to_string()).unwrap();
     let s = atlas::memory::settings::Settings::from_config(None, &h.atlas().join("state").join("index.sqlite")).unwrap();
-    // Each `atlas --hook` run is a fresh state.
-    let run = |event: &str, source: &str, command: bool| {
+    // An `atlas --hook` run in its own process is a fresh state.
+    let run = |event: &str, source: &str| {
         let mut hooks = Hooks::open(s.clone()).unwrap();
-        if command {
-            hooks.set_command_hook();
-        }
+        hooks.set_command_hook();
         hooks.set_offer_paths(Some(h.paths()));
         hooks.handle(&HookEvent { event: event.into(), session_id: "s1".into(), source: source.into(), prompt: "what next?".into(), ..HookEvent::default() }).context
     };
     let told = |ctx: &str| ctx.matches("differ from the plugin's hooks/hooks.json").count();
     for _ in 0..2 {
-        let ctx = run("UserPromptSubmit", "", true);
-        assert_eq!(told(&ctx), 0, "a prompt in a new process: {ctx}");
+        let ctx = run("UserPromptSubmit", "");
+        assert_eq!(told(&ctx), 0, "a prompt in its own process: {ctx}");
     }
-    let start = run("SessionStart", "startup", true);
-    assert_eq!(told(&start), 1, "{start}");
-    assert!(start.contains("UserPromptSubmit: a command hook starts a new process per event that reloads the model and record vectors"), "{start}");
-    assert!(!start.contains("tool_use_id"), "the command finding has its own reason: {start}");
-    assert_eq!(told(&run("SessionStart", "clear", true)), 1);
+    // The session's server tells it at the first prompt (Windows too), so a
+    // SessionStart in its own process says nothing.
+    let start = run("SessionStart", "startup");
+    assert_eq!(told(&start), 0, "{start}");
+    assert_eq!(told(&run("SessionStart", "clear")), 0);
     for source in ["resume", "compact"] {
-        let ctx = run("SessionStart", source, true);
+        let ctx = run("SessionStart", source);
         assert_eq!(told(&ctx), 0, "{source}: the same session: {ctx}");
     }
-    // Resident: the plugin's hooks with SubagentStart as a command hook.
-    let mut resident = json::parse(&same).unwrap();
-    if let Some(hooks) = resident["hooks"].as_object_mut() {
-        hooks.insert("SubagentStart".into(), command);
-    }
-    std::fs::write(h.settings(), resident.to_string()).unwrap();
-    assert_eq!(told(&run("SessionStart", "startup", true)), 0, "the first prompt tells it");
+    // The session's server, where `atlas --hook` hands its prompts.
     let mut hooks = Hooks::open(s.clone()).unwrap();
     hooks.set_offer_paths(Some(h.paths()));
     let mut prompt = || hooks.handle(&HookEvent { event: "UserPromptSubmit".into(), session_id: "s1".into(), prompt: "what next?".into(), ..HookEvent::default() }).context;
     let first = prompt();
     assert_eq!(told(&first), 1, "{first}");
-    assert!(first.contains("SubagentStart: a command hook"), "{first}");
+    assert!(first.contains("SubagentStop: no atlas hook"), "{first}");
     assert_eq!(told(&prompt()), 0);
 }
 
@@ -1978,4 +1982,90 @@ fn an_ignored_value_is_named_at_session_start_only() {
     assert!(stderr("SessionStart").contains("ATLAS_UNATTENDED=\"yes\""), "named at SessionStart");
     let later = stderr("UserPromptSubmit");
     assert!(!later.contains("ATLAS_UNATTENDED"), "not again on later events: {later}");
+}
+
+/// #446 fix round 2 (ruling ATLAS-HOOKS 0053): hooks/hooks.json has
+/// PreToolUse and PostToolUse as `mcp_tool` hooks and every other event as
+/// `atlas --hook`. A settings file an older release wrote, all `mcp_tool`
+/// hooks (the plugin's hooks before #32) or all command hooks (#32 before
+/// this round), is flagged per event by the drift check and `atlas doctor`
+/// (atlas never rewrites a user's hooks), and an `mcp_tool` PreToolUse
+/// missing a field says which, with the reason.
+#[test]
+fn an_older_releases_hooks_are_flagged_per_event() {
+    let hand = |text: &str| {
+        text.replace("plugin:atlas:atlas", "atlas")
+            .replace(r#""\"${CLAUDE_PLUGIN_ROOT}/bin/atlas\" --hook""#, r#""\"/opt/atlas/bin/atlas\" --hook""#)
+    };
+    let mcp_finding = "an mcp_tool hook, where hooks/hooks.json runs `atlas --hook`; Claude Code reports an error for an mcp_tool hook on every event while atlas's server is not connected";
+    let command_finding = "a command hook, where hooks/hooks.json has the mcp_tool hook; a command hook starts a process on every tool call, about 90 ms each through Windows' Git Bash";
+    // The shipped file, by hand: no drift.
+    assert_eq!(cs::hook_drift(&json::parse(&hand(cs::PLUGIN_HOOKS)).unwrap()), Vec::<String>::new());
+    // All mcp_tool (SessionStart and SessionEnd were command hooks even then).
+    let all_mcp = hand(include_str!("golden/hooks-mcp-tool.json"));
+    let want_mcp: Vec<String> =
+        ["UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "PreCompact"].iter().map(|e| format!("{e}: {mcp_finding}")).collect();
+    assert_eq!(cs::hook_drift(&json::parse(&all_mcp).unwrap()), want_mcp);
+    // All command hooks.
+    let mut all_command = json::parse(&hand(cs::PLUGIN_HOOKS)).unwrap();
+    let command = all_command["hooks"]["Stop"][0]["hooks"][0].clone();
+    for e in ["PreToolUse", "PostToolUse"] {
+        if let Some(h) = all_command["hooks"][e][0]["hooks"].as_array_mut() {
+            h[0] = command.clone();
+        }
+    }
+    let want_command = [format!("PreToolUse: {command_finding}"), format!("PostToolUse: {command_finding}")];
+    assert_eq!(cs::hook_drift(&all_command), want_command);
+    // A command hook beside the mcp_tool one (#446 fix round 3, review S3):
+    // both run, so each matching tool call is handled twice (on the socket
+    // and on stdio) and pays the process start again. Flagged on either event.
+    let double_finding = "a command hook beside the mcp_tool hook; each matching tool call is handled twice, and the command hook starts a process on every call, about 90 ms each through Windows' Git Bash";
+    for e in ["PreToolUse", "PostToolUse"] {
+        let mut both = json::parse(&hand(cs::PLUGIN_HOOKS)).unwrap();
+        if let Some(groups) = both["hooks"][e].as_array_mut() {
+            groups.push(json::parse(&format!(r#"{{"hooks": [{command}]}}"#)).unwrap());
+        }
+        assert_eq!(cs::hook_drift(&both), [format!("{e}: {double_finding}")], "{e}");
+    }
+    // An mcp_tool PreToolUse missing tool_use_id, with an extra field.
+    let mut short = json::parse(&hand(cs::PLUGIN_HOOKS)).unwrap();
+    if let Some(input) = short["hooks"]["PreToolUse"][0]["hooks"][0]["input"].as_object_mut() {
+        input.remove("tool_use_id");
+        input.insert("shell".into(), json::Value::String("${shell}".into()));
+    }
+    assert_eq!(cs::hook_drift(&short), ["PreToolUse: missing tool_use_id; extra shell"]);
+
+    // `atlas doctor` exits 1 on each; the first prompt's line names the
+    // findings, and the field note only for a field finding.
+    let h = Home::new("cs-drift-split");
+    let doctor = || {
+        let o = Command::new(bin()).arg("doctor").env("CLAUDE_CONFIG_DIR", h.claude()).env_remove("ATLAS_CONFIG").output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    for (text, want) in [(all_mcp.clone(), want_mcp.clone()), (all_command.to_string(), want_command.to_vec())] {
+        std::fs::write(h.settings(), &text).unwrap();
+        let (ok, out) = doctor();
+        assert!(!ok && want.iter().all(|w| out.contains(w.as_str())), "{out}");
+        let line = cs::hook_drift_line(&h.paths(), false, true).expect("a drift line");
+        assert!(want.iter().all(|w| line.contains(w.as_str())) && !line.contains("gives atlas less to go on"), "{line}");
+    }
+    // A command hook beside the mcp_tool one: the doctor and the first
+    // prompt's line say each call is handled twice; the doctor rewrites
+    // nothing (review N1).
+    let mut double = json::parse(&hand(cs::PLUGIN_HOOKS)).unwrap();
+    if let Some(groups) = double["hooks"]["PostToolUse"].as_array_mut() {
+        groups.push(json::parse(&format!(r#"{{"hooks": [{command}]}}"#)).unwrap());
+    }
+    std::fs::write(h.settings(), double.to_string()).unwrap();
+    let before = std::fs::read(h.settings()).unwrap();
+    let (ok, out) = doctor();
+    assert!(!ok && out.contains(&format!("PostToolUse: {double_finding}")), "{out}");
+    assert_eq!(std::fs::read(h.settings()).unwrap(), before, "the doctor rewrote the settings");
+    let line = cs::hook_drift_line(&h.paths(), false, true).expect("a drift line");
+    assert!(line.contains(&format!("PostToolUse: {double_finding}")) && !line.contains("gives atlas less to go on"), "{line}");
+    std::fs::write(h.settings(), short.to_string()).unwrap();
+    let line = cs::hook_drift_line(&h.paths(), false, true).expect("a drift line");
+    assert!(line.contains("PreToolUse: missing tool_use_id") && line.contains("made the agent cap count agents twice"), "{line}");
+    std::fs::write(h.settings(), hand(cs::PLUGIN_HOOKS)).unwrap();
+    assert_eq!(cs::hook_drift_line(&h.paths(), false, true), None);
 }

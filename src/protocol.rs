@@ -63,11 +63,12 @@ pub fn handle(server: &mut Server, msg: &Value) -> Option<Value> {
     let method = method.as_str();
     match method {
         "initialize" => {
-            if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
-                server.set_client(name);
-            }
-            Some(initialize(id, &params, server.instructions()))
+            // The profile is picked here, before tools/list (see [`crate::profile`]).
+            server.initialized(params.pointer("/clientInfo/name").and_then(Value::as_str));
+            let profile = server.profile().profile;
+            Some(initialize(id, &params, server.profile_instructions(), profile))
         }
+        "tools/list" => Some(ok(id, json!({ "tools": server.tool_list() }))),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(error(id, -32602, "tools/call needs params.name"));
@@ -79,7 +80,10 @@ pub fn handle(server: &mut Server, msg: &Value) -> Option<Value> {
             // Claude Code names the tool_use_id of a call in `_meta`; the
             // PreToolUse hook names the same id with the agent.
             let use_id = meta_use_id(&params);
-            match server.answer_call(name, &args, use_id) {
+            // Codex names its session in `_meta`: the conversation key
+            // when no hook names one.
+            let session = crate::profile::meta_session(&params);
+            match server.answer_with(name, &args, use_id, session.as_deref()) {
                 Ok(answer) => Some(ok(id, content(answer.into_text(), false))),
                 Err(crate::error::Error::NotFound(m)) if m.starts_with("tool ") => {
                     Some(error(id, -32602, &crate::hidden::scrub(&format!("unknown tool: {}", &m[5..]))))
@@ -116,14 +120,14 @@ fn request(msg: &Value) -> std::result::Result<(Value, String, Value), Option<Va
 
 /// The `initialize` result, with `instructions` (vault folder and source
 /// names from the file system, so scrubbed).
-fn initialize(id: Value, params: &Value, instructions: String) -> Value {
+fn initialize(id: Value, params: &Value, instructions: String, profile: crate::profile::Profile) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
     let version = if SUPPORTED.contains(&asked) { asked } else { PROTOCOL_VERSION };
     ok(
         id,
         json!({
             "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": false}, "resources": {}},
+            "capabilities": crate::profile::capabilities(profile),
             "serverInfo": {"name": "atlas", "version": env!("CARGO_PKG_VERSION")},
             "instructions": crate::hidden::scrub(&instructions).into_owned()
         }),
@@ -184,7 +188,7 @@ pub fn serve_refused(refusal: &crate::Error, mut input: impl BufRead, mut output
             Err(None) => continue,
         };
         let r = match method.as_str() {
-            "initialize" => initialize(id, &params, text.clone()),
+            "initialize" => initialize(id, &params, text.clone(), crate::profile::Profile::Full),
             "tools/call" if params.get("name").and_then(Value::as_str) == Some("hook") => {
                 let ev = crate::hooks::HookEvent::from_value(&params.get("arguments").cloned().unwrap_or(Value::Null));
                 ok(id, content(notice.answer(refusal, &ev), false))
@@ -312,6 +316,12 @@ fn hook_call(msg: &Value) -> Option<(Value, Value)> {
     Some((msg.get("id")?.clone(), crate::hooks::mark_tool_use(&args, meta_use_id(params))))
 }
 
+/// Whether a `hook` call is a model's (a toolUseId in `_meta`) while the
+/// profile hides `hook`: answered on the main thread with the refusal.
+fn refused_hook(msg: &Value, hidden: &std::sync::atomic::AtomicBool) -> bool {
+    hidden.load(std::sync::atomic::Ordering::Acquire) && msg.get("params").and_then(meta_use_id).is_some_and(|u| !u.is_empty())
+}
+
 /// The tool call's id Claude Code names in a request's `_meta` (a key
 /// ending in `toolUseId`).
 fn meta_use_id(params: &Value) -> Option<&str> {
@@ -344,11 +354,12 @@ pub fn serve_with_hooks(
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
-    serve_with_hooks_every(server, hooks, index, input, output, crate::restart::REFRESH_EVERY)
+    serve_with_hooks_every(server, hooks, index, input, output, crate::restart::REFRESH_EVERY, crate::server_check::own_socket())
 }
 
 /// [`serve_with_hooks`] with the restart point refreshed every `every`
-/// (tests use a short one).
+/// (tests use a short one), taking command hooks on the Unix socket at
+/// `socket` too ([`crate::hook_socket`]; `None` takes none).
 ///
 /// # Errors
 ///
@@ -361,7 +372,9 @@ pub fn serve_with_hooks_every(
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
     every: std::time::Duration,
+    socket: Option<std::path::PathBuf>,
 ) -> io::Result<()> {
+    use crate::hook_socket::{Job, Reply};
     use std::sync::{mpsc, Arc, Mutex};
     let out = Arc::new(Mutex::new(output));
     let (main_tx, main_rx) = mpsc::channel::<(Incoming, u64)>();
@@ -370,6 +383,7 @@ pub fn serve_with_hooks_every(
     // is dropped (a hook waits behind the one before it).
     let watch = hooks.as_ref().filter(|_| crate::hook_budget::enforced()).map(|s| Watchdog::start(s.hook_budget, out.clone()));
     let watch_reader = watch.as_ref().map(|w| (w.pending.clone(), w.limit));
+    let budget = hooks.as_ref().filter(|_| crate::hook_budget::enforced()).map(|s| s.hook_budget);
     let (hook_tx, hook_worker) = match hooks {
         Some(settings) => {
             // `None` is the warm-up signal: the main thread sends it once its
@@ -377,7 +391,7 @@ pub fn serve_with_hooks_every(
             // thread is idle (opening both at start measured +8 ms on the first
             // answer from SQLite busy waits; opening on the first hook, 22 ms
             // on that hook).
-            let (tx, rx) = mpsc::channel::<Option<(Value, Value, std::time::Instant)>>();
+            let (tx, rx) = mpsc::channel::<Option<Job>>();
             let o = out.clone();
             let pending = watch.as_ref().map(|w| w.pending.clone());
             // A larger stack than the 2 MiB default, as a backstop: a hook
@@ -391,7 +405,10 @@ pub fn serve_with_hooks_every(
                 // hook, so installing a newer atlas recovers without a restart).
                 let mut failed: Option<crate::Error> = None;
                 let mut notice = crate::hooks::RefusalNotice::default();
-                let mut open = |hooks: &mut Option<crate::hooks::Hooks>, failed: &mut Option<crate::Error>| {
+                // The re-index thread of a hook state a panic dropped, for the
+                // reopened one (#439 follow-up).
+                let mut kept: Option<crate::reindex::Reindexer> = None;
+                let mut open = |hooks: &mut Option<crate::hooks::Hooks>, failed: &mut Option<crate::Error>, kept: &mut Option<crate::reindex::Reindexer>| {
                     if hooks.is_none() {
                         let t_open = std::time::Instant::now();
                         match crate::hooks::Hooks::open(settings.clone()) {
@@ -402,7 +419,11 @@ pub fn serve_with_hooks_every(
                                 // tools/call, and the server outlives any one
                                 // session: nothing says a user is there to answer.
                                 h.serve_setup();
-                                h.set_index_opener(index.take());
+                                h.defer_judge_rows();
+                                match kept.take() {
+                                    Some(r) => h.set_reindexer(r),
+                                    None => h.set_index_opener(index.take()),
+                                }
                                 // The restart point the shutdown catch writes (#221).
                                 h.enable_restart_point();
                                 // Its advance warning: a restart pending or scheduled.
@@ -436,6 +457,14 @@ pub fn serve_with_hooks_every(
                 // The restart point's refresh is a deadline, not a timeout
                 // per message (#221): steady hook traffic still refreshes it,
                 // after a hook's answer is out, never on its path.
+                // A panic drops the hook state (#253) and keeps its re-index
+                // thread: dropping that would join it here, holding every
+                // hook queued behind until its queue drained.
+                let reset = |hooks: &mut Option<crate::hooks::Hooks>, kept: &mut Option<crate::reindex::Reindexer>| {
+                    if let Some(r) = hooks.take().and_then(|mut h| h.take_reindexer()) {
+                        *kept = Some(r);
+                    }
+                };
                 let mut due = std::time::Instant::now() + every;
                 let refresh = |hooks: &mut Option<crate::hooks::Hooks>, due: &mut std::time::Instant| {
                     if let Some(h) = hooks.as_mut() {
@@ -453,8 +482,8 @@ pub fn serve_with_hooks_every(
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
-                    open(&mut hooks, &mut failed);
-                    let Some((id, args, arrived)) = msg else { continue };
+                    open(&mut hooks, &mut failed, &mut kept);
+                    let Some(Job { args, arrived, reply }) = msg else { continue };
                     let ev = crate::hooks::HookEvent::from_value(&args);
                     // A tool call the watchdog answered while it waited in the
                     // queue is not worked (#416): its answer is out, and the
@@ -463,9 +492,15 @@ pub fn serve_with_hooks_every(
                     // a subagent, retries included).
                     // Gated calls only (every subagent call but the handoff):
                     // any other answer the watchdog gave is the worker's own.
-                    let stale = crate::hooks::gated(&ev) && pending.as_ref().is_some_and(|p| Watchdog::answered(p, &id));
-                    crate::hook_gate::begin(&id.to_string(), format!("{} {}", ev.event, ev.tool_name).trim_end());
-                    // Tests: a hook slower than its budget.
+                    // A socket's hook was answered when its connection gave up on it.
+                    let answered = match &reply {
+                        Reply::Rpc(id) => pending.as_ref().is_some_and(|p| Watchdog::answered(p, id)),
+                        Reply::Socket(_, a) => a.late(),
+                    };
+                    let stale = crate::hooks::gated(&ev) && answered;
+                    crate::hook_gate::begin(&reply.key(), format!("{} {}", ev.event, ev.tool_name).trim_end());
+                    let key = reply.key();
+                    crate::hook_gate::begin(&key, format!("{} {}", ev.event, ev.tool_name).trim_end());
                     #[cfg(test)]
                     if !stale && ev.tool_name == tests::SLOW_TOOL {
                         std::thread::sleep(tests::SLOW);
@@ -479,17 +514,36 @@ pub fn serve_with_hooks_every(
                         (None, None) => (String::new(), false),
                     };
                     if panicked {
-                        hooks = None;
+                        reset(&mut hooks, &mut kept);
                     }
+                    // Tests: a hook held between its work and its answer.
+                    #[cfg(test)]
+                    tests::hold(&ev);
                     // Answered already when the watchdog took it.
-                    let won = !stale && pending.as_ref().is_none_or(|p| Watchdog::claim(p, &id));
+                    let won = !stale
+                        && match reply {
+                            Reply::Rpc(id) => {
+                                let won = pending.as_ref().is_none_or(|p| Watchdog::claim(p, &id));
+                                if won {
+                                    let r = ok(id, content(text.clone(), false));
+                                    if let Ok(mut w) = o.lock() {
+                                        let _ = write_line(&mut *w, &r);
+                                    }
+                                }
+                                won
+                            }
+                            Reply::Socket(_, a) => a.give(text.clone()),
+                        };
                     if won {
-                        let r = ok(id, content(text.clone(), false));
-                        if let Ok(mut w) = o.lock() {
-                            let _ = write_line(&mut *w, &r);
+                        // The gate admitted the launch: its dogfood row is
+                        // written now, whichever way the answer went out.
+                        if let Some(h) = hooks.as_mut() {
+                            h.answer_won(&ev);
                         }
-                    } else if let Some(h) = hooks.as_mut().filter(|_| !stale) {
-                        // Refused by the watchdog: what this answer let in is undone.
+                    }
+                    if let Some(h) = hooks.as_mut().filter(|_| !won && !stale) {
+                        // Refused by the watchdog, or given up on by its
+                        // socket's connection: what this answer let in is undone.
                         h.answer_lost(&ev);
                     }
                     crate::hook_gate::end();
@@ -513,13 +567,17 @@ pub fn serve_with_hooks_every(
                     }
                     // Re-indexing an edited file waits until the answer is out.
                     let t_after = std::time::Instant::now();
+                    // Named, so a queued event's reason says what the worker is on.
+                    crate::hook_gate::begin(&format!("{key}:after"), format!("after {}", ev.tool_name).trim_end());
+                    crate::hook_gate::phase("after");
                     if let Some(h) = hooks.as_mut() {
                         // Its store waits are short: the next hook may be queued.
                         let _wait = crate::hook_budget::Active::until(t_after + crate::hook_budget::AFTER_WAIT);
                         if crate::hooks::guard(&settings, &ev, || h.after()).1 {
-                            hooks = None;
+                            reset(&mut hooks, &mut kept);
                         }
                     }
+                    crate::hook_gate::end();
                     let t_refresh = std::time::Instant::now();
                     if t_refresh >= due {
                         refresh(&mut hooks, &mut due);
@@ -535,12 +593,28 @@ pub fn serve_with_hooks_every(
         None => (None, None),
     };
     let mut warm_tx = hook_tx.clone();
+    // Command hooks on this session's socket go to the same worker, from
+    // atlas processes of this session's Claude Code only.
+    let peer = crate::server_check::peer_policy();
+    let listener = match (&socket, &hook_tx) {
+        (Some(path), Some(tx)) => match crate::hook_socket::listen(path, tx.clone(), server.announcer(), budget, WATCH_GRACE, peer.clone()) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("atlas hook socket {}: {e}", path.display());
+                None
+            }
+        },
+        _ => None,
+    };
     // The reader notes each hook as it reads it, before any call it
     // announces can reach the main thread, and sends every other message
     // with the mark of the hooks read before it: a call sees exactly the
     // hooks that came before it in the stream, however far ahead the
     // reader has read (see [`crate::tools::dedup::Announcer`]).
     let announcer = server.announcer();
+    // A model's call of `hook` where the profile hides it goes to the main
+    // thread, which refuses it; only a real hook reaches the worker.
+    let hook_hidden = server.hook_hidden();
     let reader = std::thread::Builder::new().name("atlas-reader".into()).spawn(move || -> io::Result<()> {
         let mut input = input;
         let mut buf = Vec::new();
@@ -552,7 +626,8 @@ pub fn serve_with_hooks_every(
                     return Ok(());
                 }
                 Incoming::Message(m) => {
-                    if let (Some(tx), Some(call)) = (&hook_tx, hook_call(&m)) {
+                    let routed = hook_call(&m).filter(|_| !refused_hook(&m, &hook_hidden));
+                    if let (Some(tx), Some(call)) = (&hook_tx, routed) {
                         let args = call.1.clone();
                         // Noted once: by the reader when the worker takes
                         // it, else by the main thread as it answers it.
@@ -562,7 +637,7 @@ pub fn serve_with_hooks_every(
                             Watchdog::expect(p, &call.0, &call.1, arrived, *limit);
                         }
                         let id = call.0.clone();
-                        if tx.send(Some((call.0, call.1, arrived))).is_ok() {
+                        if tx.send(Some(Job { args: call.1, arrived, reply: Reply::Rpc(call.0) })).is_ok() {
                             announcer.hook(&args);
                             continue;
                         }
@@ -612,6 +687,8 @@ pub fn serve_with_hooks_every(
     result?;
     drop(warm_tx);
     let read = reader.join().unwrap_or_else(|_| Err(io::Error::other("reader thread panicked")));
+    // Its queue is taken first, so the worker's ends.
+    drop(listener);
     if let Some(w) = hook_worker {
         let _ = w.join();
     }
@@ -646,7 +723,7 @@ struct Watchdog {
 
 /// After its deadline, the worker has this long to answer before the
 /// watchdog does (the worker answers right after a phase it cut).
-const WATCH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const WATCH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Watchdog {
     fn start<W: Write + Send + 'static>(limit: std::time::Duration, out: std::sync::Arc<std::sync::Mutex<W>>) -> Watchdog {
@@ -735,7 +812,7 @@ mod tests {
 
     /// A `Write` the test reads back after the server is done with it.
     #[derive(Clone, Default)]
-    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct Shared(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl Write for Shared {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
@@ -751,7 +828,7 @@ mod tests {
     /// settings over its index. The server has no memory store, so a hook
     /// that falls through to the main thread is answered with an error: an
     /// answer without one came from the `atlas-hooks` worker.
-    fn served(tag: &str) -> (std::path::PathBuf, Server, crate::memory::settings::Settings) {
+    pub(super) fn served(tag: &str) -> (std::path::PathBuf, Server, crate::memory::settings::Settings) {
         let dir = std::env::temp_dir().join(format!("atlas-proto-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let vault = dir.join("vault");
@@ -773,7 +850,7 @@ mod tests {
     }
 
     /// Each answer by id: (its text, whether it is an error).
-    fn answers(out: &Shared) -> HashMap<String, (String, bool)> {
+    pub(super) fn answers(out: &Shared) -> HashMap<String, (String, bool)> {
         let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         let mut m = HashMap::new();
         for l in text.lines() {
@@ -838,7 +915,7 @@ mod tests {
     /// echoes of a client's method or resource are scrubbed (#299 r3 N3).
     #[test]
     fn instructions_and_protocol_echoes_are_scrubbed() {
-        let r = initialize(Value::from(1), &Value::Null, "vault ma\u{3164}in\u{202E}\u{1b}[2J".into());
+        let r = initialize(Value::from(1), &Value::Null, "vault ma\u{3164}in\u{202E}\u{1b}[2J".into(), crate::profile::Profile::Full);
         assert_eq!(r["result"]["instructions"], Value::from("vault main\\u{1b}[2J"));
         let r = plain(Value::from(2), "to\u{3164}ols/li\u{200B}st", &Value::Null);
         assert_eq!(r["error"]["message"], Value::from("method not found: tools/list"));
@@ -881,6 +958,144 @@ mod tests {
     pub(crate) const KILL_TOOL: &str = "atlas_test_kill_worker";
     /// Set as the worker dies of [`KILL_TOOL`].
     pub(crate) static KILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The tool call id of a hook the worker holds after its work, before
+    /// its answer: it tells [`HOLD`]'s sender it got there, then waits for
+    /// its receiver.
+    pub(crate) const HOLD_ID: &str = "atlas-test-hold";
+    pub(crate) static HOLD: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
+        std::sync::Mutex::new(None);
+
+    pub(crate) fn hold(ev: &crate::hooks::HookEvent) {
+        if ev.tool_use_id != HOLD_ID {
+            return;
+        }
+        let Some((reached, release)) = HOLD.lock().unwrap().take() else { return };
+        let _ = reached.send(());
+        let _ = release.recv();
+    }
+
+    /// Input that runs its step at the first read, then ends.
+    struct OnRead(Option<Box<dyn FnOnce() + Send>>);
+
+    impl Read for OnRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if let Some(step) = self.0.take() {
+                step();
+            }
+            Ok(0)
+        }
+    }
+
+    /// A command hook's stdin sent on the hook socket at `sock`, and the
+    /// server's answer.
+    fn ask_socket(sock: &std::path::Path, stdin: &Value) -> String {
+        let wait = std::time::Duration::from_secs(30);
+        match crate::hook_socket::ask(sock, stdin.to_string().as_bytes(), wait) {
+            Some(crate::hook_socket::Route::Answered(s)) => s,
+            other => panic!("the hook socket did not answer: {other:?}"),
+        }
+    }
+
+    /// Launches over the hook socket share the worker's state, as `mcp_tool`
+    /// hooks did: at a builder cap of one, the second launch is the cap's
+    /// own refusal. A launch the worker admitted but answered only after its
+    /// connection gave up on it (refused it, past the budget) is undone: it
+    /// holds no slot. Once the input ends, the server stops and removes its
+    /// socket.
+    #[test]
+    fn socket_hooks_share_the_workers_state_and_a_late_answer_is_undone() {
+        if !crate::hook_budget::enforced() {
+            return;
+        }
+        use crate::orchestrate::{Kind, KindSpec, OrchestrateSpec};
+        let (dir, mut server, mut settings) = served("hook-socket");
+        settings.hook_budget = std::time::Duration::from_millis(1_000);
+        settings.snapshot_secs = 0;
+        let one = KindSpec { max: Some(1), ..Default::default() };
+        let spec = OrchestrateSpec { enabled: Some(true), kinds: vec![(Kind::Builder, one)], ..Default::default() };
+        settings.orchestrate = crate::orchestrate::resolve(Some(&spec), None, None, |_| None);
+        let transcript = dir.join("proj").join("sess.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "").unwrap();
+        let tp = transcript.to_string_lossy().into_owned();
+        // As Claude Code writes a command hook's stdin.
+        let launch = move |id: &str| {
+            let brief = "Kind: builder\nBuild the widget cache.";
+            let input = crate::json!({"description": "d", "subagent_type": "general-purpose", "prompt": brief});
+            crate::json!({"hook_event_name": "PreToolUse", "session_id": "S", "tool_name": "Agent", "tool_use_id": id, "transcript_path": tp, "tool_input": input})
+        };
+        // Named by a server pid, as a marker's socket is: this process's.
+        let sock = dir.join(format!("{}.sock", std::process::id()));
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *HOLD.lock().unwrap() = Some((reached_tx, release_rx));
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (g, s) = (got.clone(), sock.clone());
+        let step = move || {
+            // Admitted, then held past its deadline: its connection refuses it.
+            let (s1, l1) = (s.clone(), launch(HOLD_ID));
+            let first = std::thread::spawn(move || ask_socket(&s1, &l1));
+            reached.recv().unwrap();
+            let first = first.join().unwrap();
+            release.send(()).unwrap();
+            // Worked after the held one's answer was lost: its slot is free.
+            let second = ask_socket(&s, &launch("second"));
+            // Over the cap of one: the worker's own refusal.
+            let third = ask_socket(&s, &launch("third"));
+            *g.lock().unwrap() = vec![first, second, third];
+        };
+        let input = io::BufReader::new(OnRead(Some(Box::new(step))));
+        serve_with_hooks_every(&mut server, Some(settings), None, input, Shared::default(), crate::restart::REFRESH_EVERY, Some(sock.clone()))
+            .unwrap();
+        let got = got.lock().unwrap().clone();
+        let [first, second, third] = got.as_slice() else { panic!("{got:?}") };
+        assert!(first.contains("\"permissionDecision\":\"deny\"") && first.contains(crate::hooks::GATE_OVERRUN), "{first}");
+        assert!(!second.contains("deny"), "the late launch held the builder slot: {second}");
+        assert!(third.contains("\"permissionDecision\":\"deny\"") && !third.contains(crate::hooks::GATE_OVERRUN), "{third}");
+        assert!(!sock.exists(), "the stopped server left its socket");
+        // Nor does a pipe (Windows) take a connection once it stopped.
+        assert!(crate::hook_socket::ask(&sock, b"{}", std::time::Duration::from_millis(500)).is_none(), "the stopped server still takes connections");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #439 over the socket: the dogfood row of a launch the judge admitted
+    /// is written when its answer was sent on the socket, as on the stdio
+    /// path (none is left held for ever), and a launch is one row.
+    #[test]
+    fn a_launch_answered_on_the_socket_writes_its_dogfood_row() {
+        use crate::taskjudge::{ClassifierSettings, JudgeMode, ScoreSource};
+        let (dir, mut server, mut settings) = served("hook-socket-row");
+        settings.snapshot_secs = 0;
+        let log = dir.join("dogfood").join("log.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        settings.orchestrate.judge.mode = JudgeMode::Enforced;
+        settings.orchestrate.judge.log = Some(log.clone());
+        settings.orchestrate.judge.classifier = ClassifierSettings { enabled: true, source: ScoreSource::Kind, ..Default::default() };
+        let brief = dir.join("BRIEF_GADGET.md");
+        std::fs::write(&brief, "Kind: builder\nBuild the gadget.\n").unwrap();
+        let prompt = format!("Kind: builder\nLane: GADGET\nRead {} in full.", brief.display()).replace('\\', "/");
+        let input = crate::json!({"prompt": prompt, "description": "gadget", "model": "opus", "effort": "high", "subagent_type": "builder"});
+        let launch = crate::json!({"hook_event_name": "PreToolUse", "session_id": "S", "tool_name": "Agent", "tool_use_id": "row1", "tool_input": input});
+        let sock = dir.join(format!("{}.sock", std::process::id()));
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (a, s) = (answer.clone(), sock.clone());
+        let step = move || {
+            *a.lock().unwrap() = ask_socket(&s, &launch);
+        };
+        let input = io::BufReader::new(OnRead(Some(Box::new(step))));
+        serve_with_hooks_every(&mut server, Some(settings), None, input, Shared::default(), crate::restart::REFRESH_EVERY, Some(sock)).unwrap();
+        let answer = answer.lock().unwrap().clone();
+        assert!(!answer.contains("deny"), "the launch matches the pick: {answer}");
+        // The worker finished the launch (its row is written once the answer
+        // is sent) before the server stopped.
+        let rows = std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).count();
+        assert_eq!(rows, 1, "the admitted launch's dogfood row");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A `gh pr merge` hook (the review merge gate's).
     fn gate_msg(id: &str) -> String {
@@ -1187,4 +1402,85 @@ mod tests {
         assert_eq!(due("SessionStart", "b"), arrived + std::time::Duration::from_millis(crate::hook_budget::LONG_MS));
         assert_eq!(due("PreToolUse", "c"), arrived + limit);
     }
+
+    /// An input that drops `gate` at its EOF.
+    struct ReleaseAtEof<R> {
+        inner: R,
+        gate: Option<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl<R: Read> Read for ReleaseAtEof<R> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(out)?;
+            if n == 0 {
+                self.gate = None;
+            }
+            Ok(n)
+        }
+    }
+
+    /// a_panic_reset_never_waits_on_the_reindex_queue (#439 follow-up): a
+    /// hook panic dropped the hook state on the worker, and its re-index
+    /// thread with it, whose drop joins once its queue drains: the next hook
+    /// waited past its budget. The thread now outlives the reset, and the
+    /// reopened state sends to it (it got none before).
+    #[test]
+    fn a_panic_reset_never_waits_on_the_reindex_queue() {
+        if !crate::hook_budget::enforced() {
+            return;
+        }
+        let (dir, mut server, mut settings) = served("hook-panic-reindex");
+        settings.hook_budget = std::time::Duration::from_millis(1_000);
+        settings.snapshot_secs = 0;
+        let index_db = settings.index_db.clone();
+        // The re-index thread's first open waits for the input's EOF: until
+        // then it is busy and every path sent to it stays queued.
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (gate, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let counted = opens.clone();
+        let opener: crate::hooks::StoreOpener = Box::new(move || {
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let _ = held.lock().map(|g| g.recv());
+            }
+            Err(crate::Error::Db("no store".into()))
+        });
+        let write = |id: &str, file: &str| {
+            let args = crate::json!({"event": "PostToolUse", "session_id": "S", "tool_name": "Write", "tool_input": {"file_path": file}, "tool_response": {}, "tool_use_id": id});
+            (crate::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hook", "arguments": args}}).to_string() + "\n").into_bytes()
+        };
+        let line = |s: String| (s + "\n").into_bytes();
+        let ms = std::time::Duration::from_millis;
+        let out = Shared::default();
+        let steps = AfterAnswer {
+            out: out.clone(),
+            steps: vec![
+                (None, ms(0), line(hook_msg("warm", "TodoWrite"))),
+                (Some("warm"), ms(0), write("w1", "B.md")),
+                (Some("w1"), ms(0), line(hook_msg("p1", crate::hooks::TEST_PANIC_TOOL))),
+                (Some("p1"), ms(0), line(hook_msg("h2", "TodoWrite"))),
+                (Some("h2"), ms(0), write("w2", "C.md")),
+                (Some("w2"), ms(0), Vec::new()),
+            ]
+            .into(),
+        };
+        let input = ReleaseAtEof { inner: steps, gate: Some(gate) };
+        serve_with_hooks(&mut server, Some(settings), Some(opener), io::BufReader::new(input), out.clone()).unwrap();
+        drop(server);
+        let conn = crate::store::open_raw(&index_db).unwrap();
+        let rows = crate::hook_gate::logged(&conn, "").unwrap();
+        // The behaviour: no hook is held in the queue behind a worker that is
+        // joining the re-index thread. Such a hook overruns with its wait in
+        // `queue` (the whole wait: nothing of it was work); a slow runner's
+        // overrun is work, so the 1 s budget is not what is judged.
+        let stuck: Vec<_> = rows.iter().filter(|r| r.outcome.overrun() && r.queue_ms > r.work_ms).collect();
+        assert!(stuck.is_empty(), "a hook after the panic waited on the re-index queue: {stuck:?}");
+        // The start-up open, then B.md before the panic and C.md after it.
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 3, "the reopened hook state did not send to the re-index thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
+#[cfg(test)]
+#[path = "protocol_profile_tests.rs"]
+mod tests_profile;

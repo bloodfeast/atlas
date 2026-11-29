@@ -30,11 +30,27 @@ One Rust binary, one dependency (SQLite, bundled), no network at query time.
   before that gap is the panic that ended it. At 1 MiB the file is renamed to `atlas-server.log.1`, by one
   appender at a time (under `atlas-server.log.lock`; a lock older than 10 s is taken over). `atlas --hook`
   and the CLI modes do not write to it.
-- **Hooks** (`hooks/hooks.json`). Each is an `mcp_tool` hook that calls the running server's `hook`
-  tool, so no process starts per hook. Claude Code substitutes `${tool_input}` and `${tool_response}`
-  into the call as JSON text. Plugin hooks also fire inside subagents, with `agent_id` set (measured).
-  `atlas --hook` is the same logic as a command hook, reading the event on stdin. SessionStart is that
-  command hook, because Claude Code runs no `mcp_tool` hook at SessionStart (measured on 2.1.316). Its
+- **Hooks** (`hooks/hooks.json`). PreToolUse and PostToolUse, which fire on every tool call, are
+  `mcp_tool` hooks: a `hook` call on the running server's stdio, so no process starts per tool call
+  (a command hook costs about 90 ms an event on Windows, through Git Bash, as measured).
+  Claude Code substitutes `${tool_input}` and `${tool_response}` into the call as JSON text. Every
+  other event is the command hook `atlas --hook`, reading the event on stdin. It finds the server its own Claude Code started by the server's marker (`src/server_check.rs`) and
+  hands the event to it over a Unix socket, or on Windows a named pipe (`src/hook_socket.rs`, a 4-byte
+  length frame both ways; the server checks the peer process, `peer_refusal`), so the server's hook worker answers
+  every event, from its stdio and its socket alike, and what it keeps between them (a launch's brief,
+  the caps, the dogfood row, a compaction card) stays in one process (`tests/hook_split_state.rs`). SessionStart and SessionEnd, and
+  every event with no reachable socket, run in the hook's own process; with every server
+  of the session stopped, the hook does nothing but the once-per-loss notice. A hook started through a
+  shell below Claude Code (the Bash tool's shape) does nothing and says so (exit 0 with a `systemMessage`), where the platform's hook
+  runner was measured (`HOOK_RUNNER` in `src/platform/mod.rs`: Linux, where a hook is Claude Code's
+  child, and Windows, where it is below Git Bash's two `bash` and the launcher's `sh`, and a Bash tool
+  call adds a third `bash`; macOS is not judged yet); this stops an accident, not a deliberate run
+  (`exec atlas --hook` from the Bash tool has a hook's shape on both). The `mcp_tool` path has no such
+  forgery at all, the stdio being Claude Code's own. On Windows the hook also checks the pipe's owner is
+  its own account before it writes. Plugin hooks also fire
+  inside subagents, with `agent_id` set (measured). The `hook` MCP tool also answers every `mcp_tool`
+  hook of an older plugin; `atlas doctor` and a session's first prompt name a settings file whose atlas
+  hooks have another form than `hooks/hooks.json` (`hook_drift`). SessionStart's
   only output is the settings offer, once, and these until answered: for a folder atlas does not index, a line asking the
   model to ask the user whether to create a vault for the project, default yes, which also adds the project
   as a source (`atlas settings add-project --vault`).

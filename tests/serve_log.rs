@@ -78,6 +78,10 @@ fn check_line(l: &str) -> Result<(), String> {
             bad("start")
         };
     }
+    if let Some(rest) = event.strip_prefix("profile ") {
+        let ok = ["full", "pull"].iter().any(|p| ["flag", "env", "by_client", "default"].iter().any(|s| rest == format!("{p} (from {s})")));
+        return if ok { Ok(()) } else { bad("profile") };
+    }
     if let Some(rest) = event.strip_prefix("panic ") {
         let (head, msg) = match rest.split_once(" msg=\"") {
             Some((h, m)) => (h, Some(m)),
@@ -237,14 +241,16 @@ fn a_served_session_logs_start_and_eof_and_no_request_text() {
     let log = t.path().join("state").join(serve_log::FILE);
     assert_grammar(&log);
     let ls = lines(&log);
-    assert_eq!(ls.len(), 3, "{ls:?}");
+    assert_eq!(ls.len(), 4, "{ls:?}");
     assert!(ls[1].contains(" start mode=serve "), "{}", ls[1]);
-    assert!(ls[2].contains(" exit reason=eof uptime="), "{}", ls[2]);
-    assert!(ls[1].contains(&pid) && ls[2].contains(&pid), "{ls:?}");
+    // initialize picked the profile for client "t": no entry, so pull.
+    assert!(ls[2].ends_with(" profile pull (from default)"), "{}", ls[2]);
+    assert!(ls[3].contains(" exit reason=eof uptime="), "{}", ls[3]);
+    assert!(ls[1].contains(&pid) && ls[3].contains(&pid), "{ls:?}");
     // The count is of the lines the client got.
     let sent = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count();
     assert!(sent >= 7, "{sent} responses");
-    assert!(ls[2].ends_with(&format!(" responses={sent}")), "{}", ls[2]);
+    assert!(ls[3].ends_with(&format!(" responses={sent}")), "{}", ls[3]);
     let text = std::fs::read_to_string(&log).unwrap();
     let tmp = t.path().to_string_lossy().into_owned();
     for needle in [marker, "secretvault", tmp.as_str()] {

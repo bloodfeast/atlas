@@ -618,6 +618,18 @@ fn index_units(
                 Some(why) => Err(why.to_string()),
                 None => driver.clone(),
             };
+            // scip-clang reads the repository's own compilation database,
+            // which names the compiler it may run: only on a trusted root.
+            // clangd reads the same database, so the same gate holds it back.
+            let cpp_gate = if lang.name == "cpp" {
+                crate::cpp_trust::refusal(&root.name, &root.root, root.cpp, &root.root.join(&u.dir), &setup.dir)
+            } else {
+                None
+            };
+            let unit_driver = match (unit_driver, &cpp_gate) {
+                (Ok(_), Some(why)) => Err(why.clone()),
+                (other, _) => other,
+            };
             let source = match (&unit_driver, pre) {
                 (Err(why), None) => format!("scan only: {why}"),
                 (Err(_), Some(p)) => read_prebuilt(root, walk, owner, &u.dir, &p, rows, files, covered),
@@ -645,7 +657,20 @@ fn index_units(
             // missing, failed or timed out): its row's language server,
             // when one is found, before the scanner.
             let source = match source.strip_prefix("scan only: ") {
-                Some(why) if !lang.lsp.is_empty() && unread.is_none() && !matches!(setup.indexers, code::Indexers::Off(_)) => {
+                // A found clangd stays down while the gate holds it: the
+                // note says so (once, when scip-clang's note is the gate's).
+                Some(why) if cpp_gate.is_some() && unread.is_none() && !matches!(setup.indexers, code::Indexers::Off(_)) => {
+                    let gate = cpp_gate.as_deref().unwrap_or_default();
+                    let found = server.get_or_insert_with(|| crate::lsp::choose(&setup.indexers, lang.lsp)).is_ok();
+                    if found && why != gate {
+                        format!("scan only: {why}; clangd: {gate}")
+                    } else {
+                        source
+                    }
+                }
+                Some(why)
+                    if !lang.lsp.is_empty() && unread.is_none() && cpp_gate.is_none() && !matches!(setup.indexers, code::Indexers::Off(_)) =>
+                {
                     match server.get_or_insert_with(|| crate::lsp::choose(&setup.indexers, lang.lsp)) {
                         Ok((s, launch)) => {
                             let own = walk

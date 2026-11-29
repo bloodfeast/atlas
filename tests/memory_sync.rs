@@ -311,3 +311,42 @@ fn a_pointer_anchor_names_the_lines_read_note_reads_from_the_source() {
     assert!(s.answer("note", &json!({"vault": "rules", "path": "notes.txt"})).is_err());
     assert!(s.answer("note", &json!({"vault": "rules", "path": "../atlas.json"})).is_err());
 }
+
+/// the_store_warms_its_memory_tree: the re-index thread's start-up call
+/// loads the tree's encoder on the store it opened.
+#[test]
+fn the_store_warms_its_memory_tree() {
+    let f = fixture("sync-warm");
+    let c = config(&f);
+    let mut settings = Settings::from_config(Some(&c), c.db.as_ref().unwrap()).unwrap();
+    settings.tree = Some(atlas::memory::tree::TreeSpec::new("memory"));
+    settings.model = f.root.join("no-such-model.bin");
+    let mut store = open_index(&c);
+    store.set_memory_sync(Some(settings));
+    assert!(!store.memory_tree_warmed());
+    store.warm_memory_tree();
+    assert!(store.memory_tree_warmed());
+}
+
+/// a_reindexed_source_file_is_synced: the re-index thread's job rescans the
+/// source that holds the edited file.
+#[test]
+fn a_reindexed_source_file_is_synced() {
+    let f = fixture("sync-reindex");
+    let c = config(&f);
+    let settings = Settings::from_config(Some(&c), c.db.as_ref().unwrap()).unwrap();
+    {
+        let mut ms = MemoryStore::open(&settings.store).unwrap();
+        let mut w = ms.writer().unwrap();
+        import::import(&mut w, &settings.exports[1], &f.rules(), "test").unwrap();
+        w.commit().unwrap();
+    }
+    let mut store = open_index(&c);
+    store.set_memory_sync(Some(settings));
+    store.rescan_sources(None).unwrap();
+    let _ = store.take_memory_sync_reports();
+    write(&f.rules(), &(RULES.to_string() + "- 2026-01-08 Alex: appended after the import.\n"));
+    atlas::reindex::reindex(&mut store, &f.rules().to_string_lossy()).unwrap();
+    let r = store.take_memory_sync_reports();
+    assert!(r.iter().any(|r| r.export == "rules" && r.new == 1), "{r:?}");
+}

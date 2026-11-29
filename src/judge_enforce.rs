@@ -60,11 +60,28 @@
 //!
 //! While the explore launch is due, a launch at the pick is denied: the
 //! denial names the explore rung, so a due explore is never skipped.
+//!
+//! Every other agent kind (reviewer, research, other; [`kind_of`]) is judged
+//! and logged too, by [`decide_other`] (its doc is the per-kind rule): each
+//! row carries a `kind` field (a row without one is a builder's), the explore
+//! cadence and the counter stay builders', and only builder rows serve
+//! [`seed`], [`last_row`], a climb or a continue.
+//!
+//! The `outcome` of a row, filled when it is known (null is owed, on the
+//! compaction card): a builder's is its gates (an object); a reviewer's is
+//! `{"verdict": "held" | "contradicted", "findings": N, "confirmed": M}`
+//! (held up, or contradicted by a later review or the merge; findings
+//! confirmed of those raised); a research agent's is
+//! `{"answer": "used" | "redone"}`.
 
 use std::path::{Path, PathBuf};
 
 use crate::json::{self, Value};
 use crate::taskjudge::{ClassPick, RulesMap, EFFORTS, MODELS};
+
+/// The kind a dogfood row has when it names none: every row written before
+/// the hook logged all agent kinds is a builder's.
+pub const BUILDER: &str = "builder";
 
 /// The default explore cadence: every this-many routed builder launches,
 /// one is the explore launch (`orchestrate.judge.explore_every`).
@@ -278,7 +295,7 @@ pub fn last_row(log: &str, lane: &str) -> Option<LastRow> {
         .filter(|l| !l.trim().is_empty())
         .enumerate()
         .filter_map(|(i, l)| json::parse(l).ok().map(|v| (i, v)))
-        .filter(|(_, v)| v["lane"].as_str() == Some(lane))
+        .filter(|(_, v)| v["lane"].as_str() == Some(lane) && row_kind(v) == BUILDER)
         .collect();
     let (i, v) = rows.last()?;
     let base = rows.iter().rev().map(|(_, v)| v).find(|v| v["continue"].as_bool() != Some(true)).unwrap_or(v);
@@ -321,7 +338,7 @@ pub fn due(since: usize, every: usize) -> bool {
 /// next routed launch is the explore launch.
 pub fn seed(log: &str) -> usize {
     let mut since = 0;
-    for v in log.lines().filter_map(|l| json::parse(l).ok()) {
+    for v in log.lines().filter_map(|l| json::parse(l).ok()).filter(|v| row_kind(v) == BUILDER) {
         let legacy_climb = v["explore"].as_str().is_some_and(|s| {
             let s = s.trim_start().to_ascii_lowercase();
             s.strip_prefix("climb").is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
@@ -728,7 +745,8 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             brandon_call(&want)
         )
     } else {
-        format!("atlas judge (enforced): launch matches the pick, {head}; {expl}.")
+        // A launch at its pick says nothing (its row is still logged).
+        String::new()
     };
     Ok(Admit {
         pick: Some(p),
@@ -743,14 +761,139 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
     })
 }
 
+/// The kind of a launch, for the judge: the one function the launch hook,
+/// the advisory line and `note op=judge` all use, so they report the same
+/// pick. A builder is a launch [`crate::orchestrate::classify_source`] holds
+/// as one by its `Kind:` line, its `subagent_type` map or worktree
+/// isolation; a reviewer or research launch named only by its type map is
+/// that kind; anything else is [`crate::taskjudge::launch_kind`]'s. Two
+/// guesses are not made (S4): a `fork` is `other` (it inherits its parent's
+/// model, so no pair can be held, whatever its `Kind:` line), and an Explore
+/// or Plan agent with no `Kind:` line is `other`, not research. A launch
+/// description is never read as a kind.
+pub fn kind_of(s: &crate::orchestrate::OrchSettings, brief: &str, ty: &str, isolation: &str) -> &'static str {
+    use crate::orchestrate::{classify_source, Kind, KindSource};
+    if ty.trim().eq_ignore_ascii_case("fork") {
+        return "other";
+    }
+    match classify_source(s, brief, ty, isolation) {
+        (Kind::Research | Kind::BriefWriter, KindSource::Type) if ["explore", "plan"].iter().any(|t| ty.trim().eq_ignore_ascii_case(t)) => {
+            "other"
+        }
+        (Kind::Builder, KindSource::Line | KindSource::Type | KindSource::Worktree) => BUILDER,
+        (Kind::Reviewer, KindSource::Type) => "reviewer",
+        (Kind::Research | Kind::BriefWriter, KindSource::Type) => "research",
+        _ => crate::taskjudge::launch_kind(brief),
+    }
+}
+
+/// The kind a dogfood row was written for; a row with no `kind` field is a
+/// builder row (every row before the hook logged all agent kinds).
+pub fn row_kind(v: &Value) -> &str {
+    v["kind"].as_str().filter(|k| !k.is_empty()).unwrap_or(BUILDER)
+}
+
+/// The verdict on a launch that is not a builder's (a reviewer, research or
+/// other launch, `kind`): `Ok` with its row facts, `Err` with the denial.
+///
+/// The rule per kind, in one place:
+/// - The explore cadence, `Judge: explore`, `Judge: climb` and the counter
+///   are builders' alone. An explore compares a cheaper pair's outcome with
+///   the pick's, and only a builder's outcome (its gates) is graded that way;
+///   a reviewer's pick is often the map's lowest rung, which has no rung
+///   below, and a research or other launch has no outcome to compare. Such a
+///   line is denied; a non-builder row is never counted and never resets the
+///   counter.
+/// - A reviewer or research launch that has a pick launches at it (for a
+///   pick that is Brandon's call, at the top rung under it, as a builder).
+/// - An `other` launch (a fork, a web fetch, a guide) is logged with its pick
+///   when it has one and is never denied for its pair: no rule says what it
+///   should cost.
+/// - A launch with no pick (no brief named, or the classifier cannot score)
+///   is admitted at its own pair and logged with the reason: only a builder
+///   is held to a brief.
+/// - A launch at a Brandon's-call pair (xhigh or max effort) is denied on
+///   every path, with a pick or without, unless it carries `Judge:
+///   brandon-named <pair>` (S3).
+/// - `Judge: explore`, `Judge: climb` and a malformed `Judge:` line are
+///   denied for an `other` launch too, before its early return: "never
+///   denied for its pair" is about the pair, not the line (N2).
+/// - `Judge: brandon-named <pair>` is honoured as for a builder;
+///   `Judge: continue` is read as a plain launch.
+pub fn decide_other(kind: &str, scored: Result<ClassPick, String>, ask: &Ask, model: &str, effort: &str) -> Result<Admit, String> {
+    let (m, e) = launched(model, effort);
+    let shown = format!(
+        "{}/{}",
+        m.unwrap_or(if model.is_empty() { "(none)" } else { model }),
+        e.unwrap_or(if effort.is_empty() { "(none)" } else { effort })
+    );
+    let ok = |p: &(String, String)| m == Some(p.0.as_str()) && e == Some(p.1.as_str());
+    let (pick, unavailable) = match scored {
+        Ok(p) => (Some(p), None),
+        Err(why) => (None, Some(why)),
+    };
+    let admit = |pick, unavailable, brandon_named, line| {
+        Ok(Admit { pick, launched: shown.clone(), explore: false, brandon_named, speculative: false, climb: false, continued: None, unavailable, line })
+    };
+    match ask {
+        Ask::BrandonNamed(bm, be) => {
+            if !ok(&(bm.clone(), be.clone())) {
+                return Err(format!("atlas judge (enforced): the Judge line names {bm}/{be} (brandon-named) but the launch asks {shown}; pass model {bm:?} and effort {be:?}."));
+            }
+            let line = format!("atlas judge (enforced): {kind} launch, brandon-named {bm}/{be}; logged, not counted.");
+            return admit(pick, unavailable, true, line);
+        }
+        Ask::Explore | Ask::ExploreAt(..) | Ask::Climb(..) | Ask::Malformed(..) => {
+            return Err(format!(
+                "atlas judge (enforced): a {kind} launch has no explore cadence and no climb: `Judge: explore` and `Judge: climb` are builders' only. Launch without the line."
+            ));
+        }
+        Ask::Plain | Ask::Continue(_) => {}
+    }
+    // A pair that is Brandon's call (xhigh or max effort) needs his naming on
+    // every path, pick or no pick (S3); `Judge: brandon-named` returned above.
+    // brandon_tier reads the effort alone, so a launch passing no model
+    // (the agent's frontmatter model applies) is checked too (F1).
+    let tier_ask = e.map(|le| (m.unwrap_or("(none)").to_string(), le.to_string())).filter(brandon_tier);
+    if let Some(lp) = tier_ask {
+        return Err(format!("atlas judge (enforced): a {kind} launch asks {}, and {}.", pair(&lp), brandon_call(&lp)));
+    }
+    let Some(p) = pick else {
+        let why = unavailable.clone().unwrap_or_default();
+        let line = format!("atlas judge (enforced): {kind} launch at {shown} logged with no pick ({why}); no explore for {kind} launches.");
+        return admit(None, unavailable, false, line);
+    };
+    let want = (p.model.clone(), p.effort.clone());
+    let head = format!("the pick is {} (demand score {}, {})", pair(&want), p.score, p.source);
+    if kind == "other" {
+        let line = format!("atlas judge (enforced): other launch at {shown} logged, not held to the pick; {head}.");
+        return admit(Some(p), None, false, line);
+    }
+    let tier = brandon_tier(&want);
+    let run_at = if tier { ladder_cap(&want) } else { want.clone() };
+    if tier && ok(&want) {
+        return Err(format!("atlas judge (enforced): {head}, and {}; without it launch at {}, the top rung under it.", brandon_call(&want), pair(&run_at)));
+    }
+    if !ok(&run_at) {
+        let missing = if e.is_none() { " (a launch must pass effort)" } else { "" };
+        return Err(format!(
+            "atlas judge (enforced): the {kind} launch asks {shown}{missing}; {head}: pass model {:?} and effort {:?}. A {kind} launch is never an explore.",
+            run_at.0, run_at.1
+        ));
+    }
+    // A launch at its pick says nothing (its row is still logged).
+    admit(Some(p), None, false, String::new())
+}
+
 /// The dogfood log row for an admitted launch, in the log's own format:
 /// `outcome` null until the review lands, `agent_id` null until the
 /// agent starts (filled by [`fill_agent`]).
-pub fn row(ts: &str, lane: &str, brief: &str, a: &Admit, tool_use_id: &str) -> String {
+pub fn row(ts: &str, lane: &str, kind: &str, brief: &str, a: &Admit, tool_use_id: &str) -> String {
     let pick = a.pick.as_ref();
-    json::object(384, |w| {
+    json::object(400, |w| {
         w.field("ts", ts)
             .field("lane", lane)
+            .field("kind", kind)
             .field("brief", brief)
             .field("score", &pick.map(|p| p.score))
             .field("source", &pick.map(|p| p.source))
@@ -787,15 +930,23 @@ pub fn fill_agent(log: &Path, tool_use_id: &str, agent_id: &str) -> std::io::Res
     Ok(true)
 }
 
-/// The owed outcomes: each log row whose `outcome` is null, as
-/// `dogfood row N LANE (outcome owed)`, oldest first.
+/// The owed outcomes: each builder, reviewer or research log row whose
+/// `outcome` is null, as `dogfood row N LANE (outcome owed)` (`dogfood row N
+/// LANE KIND (outcome owed)` for a reviewer or research row), oldest first.
+/// An `other` row has no outcome schema (a fork, a web fetch, a guide), so it
+/// is never owed. `N` is the log line number, which counts every kind's rows.
 pub fn owed(log: &str) -> Vec<String> {
     log.lines()
         .filter(|l| !l.trim().is_empty())
         .enumerate()
         .filter_map(|(i, l)| {
             let v = json::parse(l).ok()?;
-            v["outcome"].is_null().then(|| format!("dogfood row {} {} (outcome owed)", i + 1, v["lane"].as_str().unwrap_or("?")))
+            let kind = row_kind(&v);
+            if kind == "other" {
+                return None;
+            }
+            let kind = if kind == BUILDER { String::new() } else { format!(" {kind}") };
+            v["outcome"].is_null().then(|| format!("dogfood row {} {}{kind} (outcome owed)", i + 1, v["lane"].as_str().unwrap_or("?")))
         })
         .collect()
 }

@@ -78,7 +78,7 @@ impl JudgeSettings {
 ///
 /// The deny text, naming what is missing and how to fix it.
 pub fn check_brief(prompt: &str, header: bool) -> std::result::Result<Brief, String> {
-    let brief = match read_brief(prompt) {
+    let brief = match read_brief_for(prompt, "builder") {
         Ok(Some(b)) => b,
         Ok(None) => {
             return Err("atlas judge: a builder launch must name its brief file. Write the brief to a BRIEF_<NAME>.md file and name its rooted path in the prompt (for example `Your brief is Z:/scratch/briefs/BRIEF_X.md; read it.`); the judge scores that file.".into());
@@ -347,26 +347,30 @@ pub fn names_brief(prompt: &str) -> bool {
     brief_path(prompt).is_some()
 }
 
+/// Whether a prompt names a brief a launch of `kind` is scored on
+/// ([`brief_path_for`]).
+pub fn names_brief_for(prompt: &str, kind: &str) -> bool {
+    brief_path_for(prompt, kind).is_some()
+}
+
 /// The cells' kind for a launch: its `Kind:` line (a brief writer is
-/// research), else research for an Explore or Plan agent, else reviewer
-/// when the description says review, else other.
-pub fn launch_kind(prompt: &str, subagent_type: &str, description: &str) -> &'static str {
+/// research), else other. A launch description is never read as a kind, and
+/// neither is an Explore or Plan agent without a `Kind:` line: those guesses
+/// held launches that carry no kind to a brief's pick (S4).
+pub fn launch_kind(prompt: &str) -> &'static str {
     match crate::orchestrate::brief_kind(prompt) {
         Some(crate::orchestrate::Kind::Builder) => "builder",
         Some(crate::orchestrate::Kind::Reviewer) => "reviewer",
         Some(crate::orchestrate::Kind::Research) => "research",
         // The judge has no brief-writer cell; brief writing is design work.
         Some(crate::orchestrate::Kind::BriefWriter) => "research",
-        Some(crate::orchestrate::Kind::None) => "other",
-        None if subagent_type.eq_ignore_ascii_case("Explore") || subagent_type.eq_ignore_ascii_case("Plan") => "research",
-        None if description.to_ascii_lowercase().contains("review") => "reviewer",
-        None => "other",
+        Some(crate::orchestrate::Kind::None) | None => "other",
     }
 }
 
 /// The pick for a launch prompt (its `Judge:` lines are ignored).
 pub fn judge(cells: &Cells, prompt: &str, kind: &str) -> Pick {
-    let (s, u) = cells.lookup(kind, names_brief(&strip_judge(prompt)));
+    let (s, u) = cells.lookup(kind, names_brief_for(&strip_judge(prompt), kind));
     let (model, effort) = route(s, u);
     Pick { scope: SCOPE[s], unknowns: UNKNOWNS[u], model, effort, split: s >= 3 && u == 3, source: "rule A" }
 }
@@ -562,16 +566,33 @@ pub fn kind_score(kind: &str) -> usize {
 
 /// The first brief path a prompt names: a rooted path (drive-rooted, `C:/`
 /// or `C:\`, or Unix-rooted, `/`) to a `.md` file whose name starts with
-/// `BRIEF` (a brief review's file does not count).
+/// `BRIEF`. A review brief (`BRIEF_REVIEW*`) loses to any other brief named
+/// and is the brief when it is the only one; [`brief_path_for`] has the rule
+/// by launch kind.
 pub fn brief_path(prompt: &str) -> Option<PathBuf> {
-    prompt
-        .split(|c: char| c.is_whitespace() || "\"'`<>|*?,;()[]".contains(c))
-        .map(|w| w.trim_end_matches(['.', ':', '!']))
-        .find(|w| {
-            let name = w.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_uppercase();
-            rooted(w) && w.to_ascii_lowercase().ends_with(".md") && name.starts_with("BRIEF") && !name.starts_with("BRIEF_REVIEW")
-        })
-        .map(PathBuf::from)
+    brief_path_for(prompt, "other")
+}
+
+/// The brief a launch of `kind` names. A reviewer prefers its own work
+/// order, a `BRIEF_REVIEW*.md`, and falls back to any other brief named; a
+/// builder is scored on, and held to, a non-review brief only (naming only a
+/// `BRIEF_REVIEW*.md` names no brief); every other kind prefers a non-review
+/// brief and falls back to a review one.
+pub fn brief_path_for(prompt: &str, kind: &str) -> Option<PathBuf> {
+    let words = || prompt.split(|c: char| c.is_whitespace() || "\"'`<>|*?,;()[]".contains(c)).map(|w| w.trim_end_matches(['.', ':', '!']));
+    let named = |w: &&str| {
+        let name = w.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_uppercase();
+        rooted(w) && w.to_ascii_lowercase().ends_with(".md") && name.starts_with("BRIEF")
+    };
+    let review = |w: &&str| w.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_uppercase().starts_with("BRIEF_REVIEW");
+    let own = || words().filter(named).find(review);
+    let plain = || words().filter(named).find(|w| !review(w));
+    match kind {
+        "reviewer" => own().or_else(plain),
+        "builder" => plain(),
+        _ => plain().or_else(own),
+    }
+    .map(PathBuf::from)
 }
 
 /// Whether a word is a rooted path: a drive and separator (`C:/`, `C:\`)
@@ -603,7 +624,17 @@ pub struct Brief {
 /// A named brief, or a brief its `Builds on:` line names, that cannot be
 /// read: a missing file is an error, never a fallback to the prompt.
 pub fn read_brief(prompt: &str) -> std::result::Result<Option<Brief>, String> {
-    let Some(path) = brief_path(&strip_judge(prompt)) else { return Ok(None) };
+    read_brief_for(prompt, "other")
+}
+
+/// [`read_brief`] for a launch of `kind`, which picks among the briefs the
+/// prompt names ([`brief_path_for`]).
+///
+/// # Errors
+///
+/// As [`read_brief`].
+pub fn read_brief_for(prompt: &str, kind: &str) -> std::result::Result<Option<Brief>, String> {
+    let Some(path) = brief_path_for(&strip_judge(prompt), kind) else { return Ok(None) };
     let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("brief {}: {e}", p.display()));
     let own = read(&path)?;
     let header = Header::parse(&own);
@@ -777,7 +808,7 @@ pub fn classify_with(
     if !s.enabled {
         return Ok(None);
     }
-    let brief = read_brief(prompt)?.ok_or_else(|| NO_BRIEF.to_string())?;
+    let brief = read_brief_for(prompt, kind)?.ok_or_else(|| NO_BRIEF.to_string())?;
     let (score, source) = match s.source {
         ScoreSource::Kind => (kind_score(kind), "kind"),
         ScoreSource::Head => {
@@ -1042,7 +1073,7 @@ mod tests {
             let prompt = if *brief {
                 "Kind: x\nDo the work in Z:/work/BRIEF_THING.md now."
             } else {
-                "Do the work; see Z:/work/brief_review_THING.md."
+                "Do the work; see Z:/work/notes_THING.md."
             };
             let p = judge(&cells, prompt, kind);
             assert_eq!((p.scope, p.unknowns, p.model, p.effort, p.split, p.source), (*s, *u, *m, *e, *split, "rule A"), "case {k}");
@@ -1082,17 +1113,31 @@ mod tests {
     fn brief_paths_and_kinds() {
         assert!(names_brief("Read C:\\work\\BRIEF_ONE.md in full."));
         assert!(names_brief("brief: \"Z:/a/b/brief-two.md\""));
-        assert!(!names_brief("Read Z:/a/BRIEF_REVIEW_ONE.md"));
+        // A review brief is a brief when it is the only one named (a
+        // reviewer's own work order), and loses to any other brief named.
+        assert_eq!(brief_path("Brief: Z:/a/BRIEF_REVIEW_ONE.md. Read it."), Some(PathBuf::from("Z:/a/BRIEF_REVIEW_ONE.md")));
+        assert_eq!(
+            brief_path("Review Z:/a/BRIEF_REVIEW_ONE.md against Z:/a/BRIEF_TWO.md"),
+            Some(PathBuf::from("Z:/a/BRIEF_TWO.md"))
+        );
         assert!(!names_brief("Read BRIEF_ONE.md"), "not rooted");
         assert!(names_brief("Read /tmp/work/BRIEF_ONE.md in full."), "Unix-rooted");
         assert_eq!(brief_path("See /x/BRIEF_ONE.md."), Some(PathBuf::from("/x/BRIEF_ONE.md")));
-        assert!(!names_brief("Read /x/BRIEF_REVIEW_ONE.md"));
+        assert!(names_brief("Read /x/BRIEF_REVIEW_ONE.md"));
         assert!(!names_brief("/compact"), "a slash command");
         assert_eq!(brief_path("Read BRIEF_ONE.md"), None, "not rooted");
-        assert_eq!(launch_kind("Kind: reviewer\nRead it.", "", ""), "reviewer");
-        assert_eq!(launch_kind("Find the callers.", "Explore", ""), "research");
-        assert_eq!(launch_kind("Look at the PR.", "", "PR review"), "reviewer");
-        assert_eq!(launch_kind("Do it.", "", "fix"), "other");
+        assert_eq!(launch_kind("Kind: reviewer\nRead it."), "reviewer");
+        assert_eq!(launch_kind("Find the callers."), "other");
+        assert_eq!(launch_kind("Do it."), "other");
+        // The kind picks among the briefs named (S5).
+        let both = "Review Z:/a/BRIEF_REVIEW_ONE.md against Z:/a/BRIEF_TWO.md";
+        assert_eq!(brief_path_for(both, "reviewer"), Some(PathBuf::from("Z:/a/BRIEF_REVIEW_ONE.md")));
+        assert_eq!(brief_path_for(both, "builder"), Some(PathBuf::from("Z:/a/BRIEF_TWO.md")));
+        assert_eq!(brief_path_for(both, "research"), Some(PathBuf::from("Z:/a/BRIEF_TWO.md")));
+        assert_eq!(brief_path_for("Z:/a/BRIEF_TWO.md only", "reviewer"), Some(PathBuf::from("Z:/a/BRIEF_TWO.md")));
+        assert_eq!(brief_path_for("Z:/a/BRIEF_REVIEW_ONE.md only", "builder"), None, "a builder names no review brief");
+        assert!(!names_brief_for("Read Z:/a/BRIEF_REVIEW_ONE.md", "builder"));
+        assert!(names_brief_for("Read Z:/a/BRIEF_REVIEW_ONE.md", "reviewer"));
     }
 
     #[test]

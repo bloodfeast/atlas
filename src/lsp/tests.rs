@@ -203,6 +203,7 @@ fn setup(d: &Path, root: &Path, script: &str) -> CodeSetup {
             root: root.to_path_buf(),
             build_scripts: false,
             scip: Default::default(),
+            cpp: Default::default(),
             exclude: Vec::new(),
         }],
         ..Default::default()

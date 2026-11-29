@@ -548,6 +548,9 @@ pub fn server(c: &atlas::config::Config) -> Result<atlas::tools::Server, String>
     store.rescan().map_err(|e| e.to_string())?;
     store.rescan_sources(None).map_err(|e| e.to_string())?;
     let mut server = atlas::tools::Server::new(store);
+    // Full, compared per process: the eval's parts (d) and (f) measure that,
+    // and its client name is no shipped one (see atlas::profile).
+    server.pin_profile(atlas::profile::Profile::Full, true);
     server.set_memory(atlas::memory::settings::Settings::from_config(Some(c), &db).map_err(|e| e.to_string())?);
     Ok(server)
 }
@@ -931,6 +934,7 @@ pub fn run(o: &Opts) -> Result<bool, String> {
         ok &= reached == asked && out.problems.is_empty();
     }
     let mut server = atlas::tools::Server::new(store);
+    server.pin_profile(atlas::profile::Profile::Full, true);
     server.set_memory(settings.clone());
     // The agent asking: each question's own, announced by the PreToolUse
     // hook before every call (a repeat by one agent may be a reference).
@@ -1363,6 +1367,7 @@ pub fn run(o: &Opts) -> Result<bool, String> {
         store.rescan().map_err(|e| e.to_string())?;
         store.rescan_sources(None).map_err(|e| e.to_string())?;
         let mut bare = atlas::tools::Server::new(store);
+        bare.pin_profile(atlas::profile::Profile::Full, true);
         bare.set_memory(settings.clone());
         let mut call = |t: &str, a: &Value| bare.answer(t, a).map(|x| x.into_text()).unwrap_or_else(|e| format!("error: {e}"));
         let (mut parent, mut refs, mut named, mut alone, mut after, mut extra) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
@@ -1404,6 +1409,7 @@ pub fn run(o: &Opts) -> Result<bool, String> {
         let mut store = open()?;
         store.set_memory_sync(Some(settings.clone()));
         let mut post = atlas::tools::Server::new(store);
+        post.pin_profile(atlas::profile::Profile::Full, true);
         post.set_memory(settings.clone());
         let mem = atlas::memory::MemoryStore::open(&settings.store).map_err(|e| e.to_string())?;
         let (mut pass, mut found, mut total, mut resolved, mut dangling, mut again, mut bytes) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);

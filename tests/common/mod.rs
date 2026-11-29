@@ -21,7 +21,11 @@ impl Temp {
     pub fn new(tag: &str) -> Temp {
         let n = N.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
-        let p = std::env::temp_dir().join(format!("atlas-test-{tag}-{}-{n}-{nanos}", std::process::id()));
+        // macOS's temp folder (/var/folders/../T, 49 bytes) puts a socket
+        // under it past the 104-byte sun_path limit, so tests there use
+        // /private/tmp (the canonical /tmp, so canonicalized paths compare).
+        let base = if cfg!(target_os = "macos") { PathBuf::from("/private/tmp") } else { std::env::temp_dir() };
+        let p = base.join(format!("atlas-test-{tag}-{}-{n}-{nanos}", std::process::id()));
         fs::create_dir_all(&p).unwrap();
         Temp(p)
     }

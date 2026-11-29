@@ -1109,6 +1109,7 @@ fn an_edit_reindexes_the_file_once_the_answer_is_out() {
             root: root.clone(),
             build_scripts: false,
             scip: Default::default(),
+            cpp: Default::default(),
             exclude: Vec::new(),
         }],
         ..Default::default()
@@ -1154,6 +1155,7 @@ fn an_edit_reindexes_the_file_once_the_answer_is_out() {
     std::fs::write(&n, "# N\n\nfirst words, then more\n").unwrap();
     h.handle(&edit("Write", &n.to_string_lossy()));
     h.after();
+    h.settle_reindex();
     assert_ne!(sha(&conn), before);
     // A deleted code file loses its rows; a file nothing covers is left alone.
     std::fs::remove_file(&a).unwrap();
@@ -3250,14 +3252,20 @@ mod subagent_window {
 }
 
 /// Review S4 of #192: the plugin's PreCompact hook passes the agent_id, as
-/// the other subagent-aware hooks do.
+/// the other subagent-aware hooks do. It is a command hook, whose stdin
+/// carries every field of the event; the `mcp_tool` hook it replaced
+/// (tests/golden/hooks-mcp-tool.json) named the field.
 #[test]
 fn the_plugin_passes_the_agent_id_to_pre_compact() {
     let hooks = json::parse(atlas::claude_settings::PLUGIN_HOOKS).unwrap();
-    let input = &hooks["hooks"]["PreCompact"][0]["hooks"][0]["input"];
+    let hook = &hooks["hooks"]["PreCompact"][0]["hooks"][0];
+    assert_eq!(hook["type"].as_str(), Some("command"), "{hook}");
+    let old = json::parse(include_str!("golden/hooks-mcp-tool.json")).unwrap();
+    let input = &old["hooks"]["PreCompact"][0]["hooks"][0]["input"];
     assert_eq!(input["agent_id"].as_str(), Some("${agent_id}"), "{input}");
-    let e = HookEvent::from_value(&json!({"hook_event_name": "PreCompact", "session_id": "s", "agent_id": "a9", "trigger": "auto", "transcript_path": "t.jsonl"}));
-    assert_eq!((e.agent_id.as_str(), e.trigger.as_str()), ("a9", "auto"));
+    let stdin = json!({"hook_event_name": "PreCompact", "session_id": "s", "agent_id": "a9", "trigger": "auto", "transcript_path": "t.jsonl"});
+    let e = HookEvent::from_value(&atlas::hook_socket::job_args(stdin));
+    assert_eq!((e.event.as_str(), e.agent_id.as_str(), e.trigger.as_str()), ("PreCompact", "a9", "auto"));
 }
 
 /// Seconds since the Unix epoch, as `YYYY-MM-DDTHH:MM:SS` (UTC).
@@ -4241,4 +4249,71 @@ fn a_subagents_card_lost_to_the_watchdog_is_given_again() {
     assert!(!h.handle(&event("tu3")).context.contains("atlas checkpoint"), "once");
     let store = MemoryStore::open(&s.store).unwrap();
     assert_eq!(store.lane("agent:a9f3c2").unwrap().len(), 1, "one checkpoint");
+}
+
+fn md_edit(path: &Path) -> HookEvent {
+    HookEvent {
+        tool_name: "Write".into(),
+        tool_input: json!({"file_path": path.to_string_lossy().into_owned(), "content": "x"}),
+        tool_response: json!({"filePath": path.to_string_lossy().into_owned()}),
+        ..ev("PostToolUse")
+    }
+}
+
+/// memory_write_does_not_block_hooks: the store a note's re-index opens (and
+/// the tree rebuild after it) is slow; the worker's `after` returns at once.
+#[test]
+fn memory_write_does_not_block_hooks() {
+    let t = Temp::new("h-stall");
+    let mut h = Hooks::open(settings(t.path())).unwrap();
+    // The opener (the thread's first step) holds until the test lets go: an
+    // `after` that waited for it would hang here.
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    h.set_index_opener(Some(Box::new(move || {
+        let _ = gate.lock().map(|g| g.recv());
+        Err(atlas::Error::Db("slow".into()))
+    })));
+    h.handle(&md_edit(&t.path().join("n.md")));
+    h.after();
+    assert_eq!(h.reindex_owed(), 0, "the note went to the re-indexer");
+    drop(go);
+    h.settle_reindex();
+}
+
+/// reindex_errors_still_reported: a re-index that fails off the worker lands
+/// in the hook's miss log at the next `after`.
+#[test]
+fn reindex_errors_still_reported() {
+    let t = Temp::new("h-reindex-err");
+    let s = settings(t.path());
+    // The index store's schema (the miss log) is there; only the opener fails.
+    let vault = t.path().join("notes");
+    write(&vault.join("a.md"), "# A\n");
+    drop(atlas::store::Store::open(&s.index_db, atlas::paths::Vaults::new(&[("notes".to_string(), vault)]).unwrap()).unwrap());
+    let mut h = Hooks::open(s.clone()).unwrap();
+    h.set_index_opener(Some(Box::new(|| Err(atlas::Error::Db("no store".into())))));
+    let n = t.path().join("n.md");
+    h.handle(&md_edit(&n));
+    h.after();
+    h.settle_reindex();
+    h.after();
+    let conn = atlas::db::Connection::open(&s.index_db).unwrap();
+    let c: i64 = conn.query_row("SELECT COUNT(*) FROM misses WHERE query LIKE 'reindex %' AND reason LIKE '%no store%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(c, 1);
+}
+
+/// the_reindexer_starts_at_server_start: the thread opens its store and warms
+/// the encoder when the opener is set, not at the first note edit.
+#[test]
+fn the_reindexer_starts_at_server_start() {
+    let t = Temp::new("h-early-reindex");
+    let mut h = Hooks::open(settings(t.path())).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    h.set_index_opener(Some(Box::new(move || {
+        let _ = tx.lock().map(|t| t.send(()));
+        Err(atlas::Error::Db("no store".into()))
+    })));
+    rx.recv().expect("the opener ran with no note edited");
 }

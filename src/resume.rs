@@ -123,7 +123,7 @@ pub fn card(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now: &st
 ///
 /// [`crate::Error::Db`].
 pub fn card_with(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now: &str, cleared: bool, ideas: Option<&str>) -> Result<Option<String>> {
-    build(store, orch, transcript, now, cleared, Opts { ideas, stale_days: crate::questions::STALE_DAYS, budget: CARD_BYTES })
+    build(store, orch, Some(transcript), now, cleared, Opts { ideas, stale_days: crate::questions::STALE_DAYS, budget: CARD_BYTES, header: HEADER })
 }
 
 /// [`card_with`] with open questions flagged stale past `stale_days`
@@ -133,7 +133,27 @@ pub fn card_with(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now
 ///
 /// [`crate::Error::Db`].
 pub fn card_stale_after(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now: &str, cleared: bool, ideas: Option<&str>, stale_days: i64) -> Result<Option<String>> {
-    build(store, orch, transcript, now, cleared, Opts { ideas, stale_days, budget: CARD_BYTES })
+    build(store, orch, Some(transcript), now, cleared, Opts { ideas, stale_days, budget: CARD_BYTES, header: HEADER })
+}
+
+/// The project card's first line: the store now, not at a session's start.
+const PROJECT_HEADER: &str = "atlas project card (where the work stands; `recall KEY` reads a key whole):\n";
+
+/// The no-arg `recall` answer when nothing is filed.
+pub const NOTHING_FILED: &str = "atlas: nothing filed yet in this project\n";
+
+/// The project card: the resume card's lines with no transcript (no
+/// previous goal, no orphans, no transcript read) and no ideas line, within
+/// [`CARD_BYTES`], headed as the store now. The no-arg `recall` answers it
+/// and the pull profile prepends it to a conversation's first answer: one
+/// builder, so a later carrier (an MCP prompt) shows the same text. `None`
+/// when nothing is filed.
+///
+/// # Errors
+///
+/// [`crate::Error::Db`].
+pub(crate) fn project_card(store: &MemoryStore, orch: &OrchSettings, now: &str, stale_days: i64) -> Result<Option<String>> {
+    build(store, orch, None, now, false, Opts { ideas: None, stale_days, budget: CARD_BYTES, header: PROJECT_HEADER })
 }
 
 #[cfg(test)]
@@ -148,6 +168,8 @@ struct Opts<'a> {
     stale_days: i64,
     /// The card's bytes.
     budget: usize,
+    /// Its first line.
+    header: &'static str,
 }
 
 /// [`card`] in `budget` bytes, for the gate's test in xtask.
@@ -157,12 +179,21 @@ struct Opts<'a> {
 /// [`crate::Error::Db`].
 #[cfg(feature = "dev")]
 pub fn card_within(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now: &str, cleared: bool, budget: usize) -> Result<Option<String>> {
-    build(store, orch, transcript, now, cleared, Opts { ideas: None, stale_days: crate::questions::STALE_DAYS, budget })
+    build(store, orch, Some(transcript), now, cleared, Opts { ideas: None, stale_days: crate::questions::STALE_DAYS, budget, header: HEADER })
 }
 
-fn build(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now: &str, cleared: bool, opts: Opts<'_>) -> Result<Option<String>> {
-    let Opts { ideas, stale_days, budget } = opts;
-    let prev = previous_transcript(Path::new(transcript));
+fn build(
+    store: &MemoryStore,
+    orch: &OrchSettings,
+    transcript: Option<&str>,
+    now: &str,
+    cleared: bool,
+    opts: Opts<'_>,
+) -> Result<Option<String>> {
+    let Opts { ideas, stale_days, budget, header } = opts;
+    // No transcript (the project card): no previous session, so no goal
+    // line, no orphan line and nothing read from the transcripts' folder.
+    let prev = transcript.and_then(|t| previous_transcript(Path::new(t)));
     let mut lines: Vec<String> = Vec::new();
 
     let handoffs = store.handoff_keys()?;
@@ -217,7 +248,7 @@ fn build(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now: &str, 
         late.push(after_line(&after.lanes, AFTER_BYTES));
     }
     // A new process only: a cleared session's agents may still run.
-    if !cleared {
+    if !cleared && transcript.is_some() {
         let (from, orphans) = orphans(store, orch, prev.as_deref(), now)?;
         if !orphans.is_empty() {
             let n = orphans.len();
@@ -352,7 +383,7 @@ fn build(store: &MemoryStore, orch: &OrchSettings, transcript: &str, now: &str, 
     };
     // The resume line is reserved with the ask, so a full card still shows it.
     let ask = format!("{goal_line}{amended}{resume}Before other work, ask the user one multiple-choice question: (1) {first}, (2) change it first, or (3) do something more pressing.\n");
-    Ok(Some(fit(&lines, &ask, budget)))
+    Ok(Some(fit(header, &lines, &ask, budget)))
 }
 
 /// What came after the live lanes' handoffs, for the card.
@@ -513,10 +544,10 @@ fn is_lane(scope: &str) -> bool {
 /// past the budget is cut at its last item boundary (`; ` or `, `) with
 /// ` ...`, or at a character boundary when it has none; a line with no
 /// useful room is dropped, and a later, shorter line may still fit.
-fn fit(lines: &[String], tail: &str, budget: usize) -> String {
+fn fit(header: &str, lines: &[String], tail: &str, budget: usize) -> String {
     const MIN_LINE: usize = 40;
-    let mut out = String::from(HEADER);
-    let mut left = budget.saturating_sub(HEADER.len() + tail.len());
+    let mut out = String::from(header);
+    let mut left = budget.saturating_sub(header.len() + tail.len());
     for l in lines {
         if l.len() < left {
             out.push_str(l);
@@ -1102,7 +1133,7 @@ mod tests {
     #[test]
     fn fit_cuts_at_an_item_boundary_and_keeps_the_ask() {
         let long = format!("- list: {}", (0..100).map(|i| format!("key:{i:03}")).collect::<Vec<_>>().join(", "));
-        let out = fit(&[long, "- short line".into()], "ASK\n", 400);
+        let out = fit(HEADER, &[long, "- short line".into()], "ASK\n", 400);
         assert!(out.len() <= 400, "{}", out.len());
         let cut = out.lines().nth(1).unwrap();
         assert!(cut.ends_with(" ...") && !cut.ends_with(", ..."), "{cut}");
