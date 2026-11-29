@@ -98,14 +98,57 @@ the answer does not depend on which snapshots have been folded.
 
 ## Hooks
 
-`hooks/hooks.json` wires Claude Code `mcp_tool` hooks to the plugin's own server, so no process starts per hook; the
-server answers `hook` calls on a worker thread of their own, never behind a slow tool call. `atlas --hook` answers the
-same events as a command hook (the event JSON on stdin), one process per event, with one exception: a subagent's
-brief (the Agent call's prompt) is held by the server between the `PreToolUse` that carries it and the
-`SubagentStart` that injects its recall, so as a command hook `SubagentStart` has no brief and injects no lane
-recall. Use the `mcp_tool` hooks for subagent recall. For clients other than Claude Code (Codex runs command hooks),
-SessionStart and UserPromptSubmit are a pinned contract, on [[Other MCP clients]]; every other event is not stable
-outside Claude Code.
+`hooks/hooks.json` wires PreToolUse and PostToolUse, which fire on every tool call, as `mcp_tool` hooks: a `hook`
+call on the plugin's own server, so no process starts per tool call. A command hook costs a process start per
+event, about 90 ms on Windows, where Claude Code runs it through Git Bash, against a few ms for an `mcp_tool` hook.
+While the server is not connected, Claude Code reports an error for each of these two on every tool call, and the
+notice below says so. Every other event runs `atlas --hook`, as a command hook (the event JSON on stdin). That short
+process hands the event to the session's own server over a Unix socket (`<pid>.sock` in the data folder's
+`live-servers/`, beside the server's marker; on Windows a named pipe `\\.\pipe\atlas-hook-<folder hash>-<pid>` that
+only the user's own account can open, which remote clients cannot reach, and whose server the hook checks is the
+process its marker names), and the server answers it on a worker thread of its own, never behind
+a slow tool call. The same worker answers the `mcp_tool` hooks, so what the server keeps between events stays in
+one process: a subagent's brief (the Agent call's prompt), held between the `PreToolUse` that carries it and the
+`SubagentStart` that injects its recall, the session's caps (a launch's slot, freed by its `SubagentStop`), a
+launch's dogfood row, a subagent's compaction card, and what it already said. SessionStart and SessionEnd run in the hook's own process: they come
+before a server is marked and after it is gone. When every server of the session has stopped, the hook does
+nothing, and the `UserPromptSubmit` hook says once per loss that atlas is off. Where a running server's socket
+cannot be reached, the hook runs in its own process: it works, but `SubagentStart` has no brief there and injects
+no lane recall. A server that cannot answer (it refuses the sender, the input is bad, it is stopping) says nothing,
+so the hook prints nothing and the event passes, as a failing `mcp_tool` hook does; one that answers late is
+answered by the event's budget, a launch refused as with the `mcp_tool` hook (with the budget off, by the longest
+budget). Only a plain `atlas --hook` goes to the server: one with its own `--config`, `--db`, `--project` or
+`--client` runs in its own process, since it names a configuration or a client the server may not have. A
+hand-installed setup (hooks in `settings.json`) from an older release, all `mcp_tool` hooks or all command hooks,
+is not rewritten: `atlas doctor` and the session's first prompt name each event whose atlas hook has another form
+than `hooks/hooks.json`, or whose `mcp_tool` input lacks a field. A setup whose `UserPromptSubmit` hook is still an
+`mcp_tool` hook can add `atlas --server-check` as a `UserPromptSubmit` command hook
+for the once-per-loss notice alone (`hooks/hooks.json` does not ship it: its `UserPromptSubmit` hook says it). For clients other than Claude Code (Codex runs command hooks), SessionStart and
+UserPromptSubmit are a pinned contract, on [[Other MCP clients]]; every other event is not stable outside Claude Code.
+
+atlas cannot tell a hook from the model running `atlas --hook` itself: both are the same binary, run as the same
+user, and the model can also write the store through atlas's tools. It drops only the accidental case. On Linux, a
+hook is Claude Code's own child (or a `sh -c` of Claude Code's), while a Bash tool call runs under the tool's own
+shell, so `atlas --hook` started through another process below Claude Code does nothing and says so (a
+`systemMessage`, exit 0: stderr of a failing hook is shown only in verbose mode). Only Claude Code's own hooks are
+judged this way: Copilot CLI and Gemini CLI run on node and opencode on bun, which count as Claude Code, and run
+their hooks through a shell, so theirs (`--client`) never are. A deliberate run can still look like a hook, for
+example with `exec`. On Windows, Claude Code runs a hook in Git Bash: `bin\bash.exe -c`, then `usr\bin\bash.exe`,
+then the plugin's `bin/atlas` launcher under `sh`, then `atlas.exe`; a Bash tool call adds the tool's own subshell,
+a third `bash`, so there too `atlas --hook` from the Bash tool does nothing and says so, and an `exec` in it still
+looks like a hook. On macOS, where how Claude Code starts a hook has not been measured, nothing is judged this
+way. The `mcp_tool` hooks (PreToolUse and PostToolUse) have no such gap: their events come on the server's stdio,
+which only Claude Code holds.
+
+On Windows the hook also checks, before it writes, that the pipe it opened is owned by its own account and served
+by the process the marker names: pipe names are machine-wide, and another account could make one first.
+
+The server also checks who writes to its socket. It reads the process id of each connection (the kernel's word on
+Unix, the pipe client's process id on Windows) and takes an event only from an atlas process whose Claude Code is
+the server's own, and where the hook runner was measured, not through the Bash tool's shell. A script of the
+model's that writes to the socket by hand (a Python or `socat` one-liner) is not atlas, so a forged
+`SubagentStop` cannot free a builder's cap slot, nor can a forged event feed recall. The refusal is a line in the
+server log.
 
 A subagent's launch is named by the tool use id in its meta file (`agent-<id>.meta.json`), but Claude Code writes
 that file only after `SubagentStart` answers. So the start takes a launch only when that is unambiguous: exactly one
@@ -254,7 +297,7 @@ lacks gets nothing in every session, fresh or not; that is the gate, not the per
   boundary closed, without waiting on the tool call's budget; a card the hook watchdog dropped is owed again.
   Every record of a subagent's own transcript is marked `isSidechain`, and there those are read as its own.
   Every subagent PreCompact is a `compact:subagent` hook-log row. The owed card and the boundaries seen are held
-  by the serving process only, so this needs the `mcp_tool` hooks: under `atlas --hook` (a process per event)
+  by the serving process only, so this needs the server's hook socket: where a hook runs in its own process
   PreCompact still writes the agent's checkpoint, but no card follows, and a compaction with no PreCompact is
   not seen. Persisting that state would put a store write on every subagent tool call's path.
 - **The live agents and their PRs:** the `agents` line names each agent of the session the host lists as running,

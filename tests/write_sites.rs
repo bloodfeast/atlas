@@ -41,7 +41,7 @@ const SITES: &[(&str, usize, &str)] = &[
     ("memory/check.rs", 3, "a read snapshot transaction; a lock taken only to read; VACUUM INTO writes a copy, not the store"),
     ("memory/export.rs", 2, "write: its own BEGIN IMMEDIATE (or the caller's) and memory::check_locked before any file; the export_files row inside it"),
     ("memory/mod.rs", 32, "open and migrate path (make_schema re-checks under the lock; its v2 copy is VACUUM INTO on a read-only second connection, writing a copy, not the store); guarded and check_locked themselves; Writer opens with check_locked; meta_set and record_jsonl_end under memory::guarded"),
-    ("memory/vectors.rs", 4, "ensure_schema is read-path setup DDL (prune runs it under memory::guarded); embed_pending under memory::check_locked; prune under memory::guarded"),
+    ("memory/vectors.rs", 10, "ensure_schema is read-path setup DDL (prune runs it under memory::guarded); embed_pending under memory::check_locked; prune under memory::guarded; TreeVecs load, save and prune (tree_vec cache) under memory::guarded"),
     ("orchestrate.rs", 12, "record_finish: RELEASE_TABLE, the row and the prune under memory::guarded; record_session_start: SESSION_START_TABLE, the row and the prune under memory::guarded; clear_finish's delete under memory::guarded; sync_pending: PENDING_TABLE (and its scan_from column for a table an older build made, pending_columns), its rows and the prune under memory::guarded"),
     ("pr_digest.rs", 7, "record: BEGIN IMMEDIATE then store::guard, COMMIT or ROLLBACK; pr_heads under store::guarded"),
     ("redact.rs", 1, "PEM armor \"BEGIN\", not SQL"),

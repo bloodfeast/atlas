@@ -2231,7 +2231,7 @@ pub fn project_line(p: &Paths, cwd: &Path, roots: &[PathBuf]) -> Option<String> 
         ("atlas settings", String::new())
     };
     Some(format!(
-        "atlas: this project ({name}) is not indexed. In your first reply, whatever the task, ask the user in one line: \"create a vault for this project at {at}? yes / other folder / no\" (yes is the default; yes and other folder also add the project as a source). On yes run `{run} add-project --vault \"{key}\"`, on other folder `{run} add-project --vault-at \"FOLDER\" \"{key}\"`, on no `atlas settings add-project --no \"{key}\"`;{which} `atlas settings undo` reverses a yes. With no answer, or no user to ask, run nothing: atlas asks again next session."
+        "atlas: this project ({name}) is not indexed. Start your first reply with this question, in one line, whatever the task, then do the task: \"create a vault for this project at {at}? yes / other folder / no\" (yes is the default; yes and other folder also add the project as a source). On yes run `{run} add-project --vault \"{key}\"`, on other folder `{run} add-project --vault-at \"FOLDER\" \"{key}\"`, on no `atlas settings add-project --no \"{key}\"`;{which} `atlas settings undo` reverses a yes. With no answer, or no user to ask, run nothing: atlas asks again next session."
     ))
 }
 
@@ -2251,10 +2251,13 @@ fn project_name(dir: &str, taken: &[String]) -> String {
 
 /// Whether a folder holds code the code index would read: Rust, WGSL, or a
 /// language of [`crate::langs`] (a source file or a unit marker such as
-/// `go.mod`).
-fn has_code(dir: &Path) -> bool {
-    dir.join("Cargo.toml").is_file()
-        || crate::code::walk(dir).is_ok_and(|w| !w.rust.is_empty() || !w.wgsl.is_empty() || !w.source.is_empty() || !crate::code::units(&w).is_empty())
+/// `go.mod`), and whether that code includes C++ (a source file or a
+/// compilation database).
+fn code_kinds(dir: &Path) -> (bool, bool) {
+    let Ok(w) = crate::code::walk(dir) else { return (dir.join("Cargo.toml").is_file(), false) };
+    let units = crate::code::units(&w);
+    let cpp = units.iter().any(|u| u.lang.name == "cpp") || w.source.iter().any(|f| crate::langs::of_path(&f.path).is_some_and(|l| l.name == "cpp"));
+    (dir.join("Cargo.toml").is_file() || !w.rust.is_empty() || !w.wgsl.is_empty() || !w.source.is_empty() || !units.is_empty(), cpp)
 }
 
 // ------------------------------------------------------- the project vault
@@ -2543,7 +2546,7 @@ pub fn add_project_vault(p: &Paths, io: &mut Io, dir: &Path, vault: Option<&Vaul
         }
     };
     // A walk of the folder: not under the lock, and it depends on nothing there.
-    let code = has_code(Path::new(&key));
+    let (code, cpp) = code_kinds(Path::new(&key));
     // From here on every decision rests on the file as read under the lock.
     let held = if io.dry_run { p.unlocked() } else { p.lock_config()? };
     let c = crate::config::Config::load(&cfg).map_err(|e| e.to_string())?;
@@ -2588,9 +2591,15 @@ pub fn add_project_vault(p: &Paths, io: &mut Io, dir: &Path, vault: Option<&Vaul
         did.push(format!("source {name}"));
         manual.push(format!("add {{\"name\": \"{name}\", \"root\": \"{key}\", \"include\": [\"**/*.md\"]}} to {}", to("\"sources\"")));
         if code {
-            adds.push((&["code", "roots"], crate::json!({"name": format!("{name}-code"), "root": key.clone()})));
+            // C++ is asked about: scip-clang runs on its compilation
+            // database only once the user approves it (`atlas trust cpp`).
+            let (root, extra) = match cpp {
+                true => (crate::json!({"name": format!("{name}-code"), "root": key.clone(), "cpp": {"trust": "ask"}}), ", \"cpp\": {\"trust\": \"ask\"}"),
+                false => (crate::json!({"name": format!("{name}-code"), "root": key.clone()}), ""),
+            };
+            adds.push((&["code", "roots"], root));
             did.push(format!("code root {name}-code"));
-            manual.push(format!("add {{\"name\": \"{name}-code\", \"root\": \"{key}\"}} to {}", to("\"code\".\"roots\"")));
+            manual.push(format!("add {{\"name\": \"{name}-code\", \"root\": \"{key}\"{extra}}} to {}", to("\"code\".\"roots\"")));
         }
     }
     if let Some(v) = &plan {
@@ -2983,11 +2992,11 @@ pub fn repos_line(p: &Paths, cwd: &Path, ctx: &OfferCtx) -> Option<String> {
         // a project of its own first (named after its configuration folder, or
         // by the user in a terminal), so "add to an existing project" is no answer.
         return Some(format!(
-            "atlas: this folder ({folder}) holds {n} git repo{plural} ({shown}) and atlas has no projects yet. In your first reply, whatever the task, ask the user in one line: new project here with these {n} repo{plural} and a vault for its notes at {vault} (atlas first moves its current setup into a project of its own) / skip. On new run `atlas settings add-project --new \"{key}\"` (add `--vault-at \"FOLDER\"` if the user names another vault folder, `--no-vault` if they want none), on skip `atlas settings add-project --no \"{key}\"`; `atlas settings undo` reverses new, the move included. With no answer, or no user to ask, run nothing: atlas asks again next session."
+            "atlas: this folder ({folder}) holds {n} git repo{plural} ({shown}) and atlas has no projects yet. Start your first reply with this question, in one line, whatever the task, then do the task: new project here with these {n} repo{plural} and a vault for its notes at {vault} (atlas first moves its current setup into a project of its own) / skip. On new run `atlas settings add-project --new \"{key}\"` (add `--vault-at \"FOLDER\"` if the user names another vault folder, `--no-vault` if they want none), on skip `atlas settings add-project --no \"{key}\"`; `atlas settings undo` reverses new, the move included. With no answer, or no user to ask, run nothing: atlas asks again next session."
         ));
     }
     Some(format!(
-        "atlas: this folder ({folder}) is no atlas project and holds {n} git repo{plural} ({shown}). In your first reply, whatever the task, ask the user in one line: new project here with these {n} repo{plural} and a vault for its notes at {vault} / add to an existing project ({existing}) / skip. On new run `atlas settings add-project --new \"{key}\"` (add `--vault-at \"FOLDER\"` if the user names another vault folder, `--no-vault` if they want none), on add `atlas settings add-project --to NAME \"{key}\"`, on skip `atlas settings add-project --no \"{key}\"`; `atlas settings undo` reverses either. With no answer, or no user to ask, run nothing: atlas asks again next session."
+        "atlas: this folder ({folder}) is no atlas project and holds {n} git repo{plural} ({shown}). Start your first reply with this question, in one line, whatever the task, then do the task: new project here with these {n} repo{plural} and a vault for its notes at {vault} / add to an existing project ({existing}) / skip. On new run `atlas settings add-project --new \"{key}\"` (add `--vault-at \"FOLDER\"` if the user names another vault folder, `--no-vault` if they want none), on add `atlas settings add-project --to NAME \"{key}\"`, on skip `atlas settings add-project --no \"{key}\"`; `atlas settings undo` reverses either. With no answer, or no user to ask, run nothing: atlas asks again next session."
     ))
 }
 
@@ -3423,23 +3432,31 @@ pub fn offer_interactive(config: Option<&Path>, db: &Path, user_state: Option<&P
 /// input is checked against.
 pub const PLUGIN_HOOKS: &str = include_str!("../hooks/hooks.json");
 
-/// An atlas hook as declared: an `mcp_tool` hook on atlas's `hook` tool (a
-/// server named `atlas` or `plugin:...:atlas`) with its input fields, or a
-/// command hook running `atlas --hook` (`None`: it gets the whole event).
-fn atlas_hook(h: &Value) -> Option<Option<std::collections::BTreeSet<String>>> {
+/// How an atlas hook is declared: a command hook running `atlas --hook`
+/// (it gets the whole event on stdin), or an `mcp_tool` hook on atlas's
+/// `hook` tool (a server named `atlas` or `plugin:...:atlas`) with the
+/// fields of its input.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum HookForm {
+    Command,
+    McpTool(std::collections::BTreeSet<String>),
+}
+
+/// The form of an atlas hook; `None` for a hook that is not atlas's.
+fn atlas_hook(h: &Value) -> Option<HookForm> {
     let s = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or("");
     let server = s("server");
     match s("type") {
         "mcp_tool" if s("tool") == "hook" && (server == "atlas" || server.ends_with(":atlas")) => {
-            Some(Some(h.get("input").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default()))
+            Some(HookForm::McpTool(h.get("input").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default()))
         }
-        "command" if s("command").contains("atlas") && s("command").contains("--hook") => Some(None),
+        "command" if s("command").contains("atlas") && s("command").contains("--hook") => Some(HookForm::Command),
         _ => None,
     }
 }
 
 /// Every atlas hook of a settings value, by event, in file order.
-fn atlas_hooks(settings: &Value) -> Vec<(String, Option<std::collections::BTreeSet<String>>)> {
+fn atlas_hooks(settings: &Value) -> Vec<(String, HookForm)> {
     let mut out = Vec::new();
     let Some(events) = settings.get("hooks").and_then(Value::as_object) else { return out };
     for (event, groups) in events {
@@ -3456,11 +3473,14 @@ fn atlas_hooks(settings: &Value) -> Vec<(String, Option<std::collections::BTreeS
 
 /// How the atlas hooks in a Claude Code settings value differ from
 /// `hooks/hooks.json`, one line per finding: an event the plugin hooks with
-/// no live atlas hook, an `mcp_tool` hook whose input fields differ (the
-/// missing and extra fields), and an atlas hook on an event the plugin does
-/// not hook. A command hook is compared by its event only, and said on
-/// UserPromptSubmit or SubagentStart, where each event starts a new process
-/// that reloads the model and record vectors. Empty when they match or the settings hold no atlas hook (the
+/// no live atlas hook, an `mcp_tool` hook where the plugin runs
+/// `atlas --hook`, a command hook alone where the plugin has an `mcp_tool`
+/// hook (PreToolUse and PostToolUse), a command hook beside that `mcp_tool`
+/// hook (each call handled twice), an `mcp_tool` hook whose input fields
+/// differ (the missing and extra fields), and an atlas hook on an event the
+/// plugin does not hook. An older release's settings, all `mcp_tool` hooks
+/// or all command hooks, is flagged this way: atlas never rewrites a user's
+/// hooks. Empty when they match or the settings hold no atlas hook (the
 /// plugin's own hooks are then the ones in use).
 pub fn hook_drift(settings: &Value) -> Vec<String> {
     let live = atlas_hooks(settings);
@@ -3475,18 +3495,31 @@ pub fn hook_drift(settings: &Value) -> Vec<String> {
             continue;
         }
         events.push(event);
-        let here: Vec<&Option<std::collections::BTreeSet<String>>> = live.iter().filter(|(e, _)| e == event).map(|(_, f)| f).collect();
+        let here: Vec<&HookForm> = live.iter().filter(|(e, _)| e == event).map(|(_, f)| f).collect();
         if here.is_empty() {
             out.push(format!("{event}: no atlas hook"));
             continue;
         }
-        let Some(want) = want else { continue };
-        // A command hook is one process per event: on a recalling event it
-        // reloads the model and every record vector each time.
-        if matches!(event.as_str(), "UserPromptSubmit" | "SubagentStart") && here.iter().any(|f| f.is_none()) {
+        let mcp: Vec<&std::collections::BTreeSet<String>> = here
+            .iter()
+            .filter_map(|f| match f {
+                HookForm::McpTool(fields) => Some(fields),
+                HookForm::Command => None,
+            })
+            .collect();
+        let HookForm::McpTool(want) = want else {
+            if !mcp.is_empty() {
+                out.push(format!("{event}: {MCP_TOOL_FINDING}"));
+            }
+            continue;
+        };
+        if mcp.is_empty() {
             out.push(format!("{event}: {COMMAND_FINDING}"));
+        } else if here.len() > mcp.len() {
+            // Both run: each matching tool call is handled twice.
+            out.push(format!("{event}: {DOUBLE_FINDING}"));
         }
-        for fields in here.into_iter().flatten() {
+        for fields in mcp {
             let missing: Vec<&str> = want.difference(fields).map(String::as_str).collect();
             let extra: Vec<&str> = fields.difference(want).map(String::as_str).collect();
             if missing.is_empty() && extra.is_empty() {
@@ -3511,20 +3544,19 @@ pub fn hook_drift(settings: &Value) -> Vec<String> {
     out
 }
 
-/// The [`hook_drift`] finding for a command hook on a recalling event.
-const COMMAND_FINDING: &str = "a command hook starts a new process per event that reloads the model and record vectors; use the mcp_tool hook";
+/// The [`hook_drift`] finding for an `mcp_tool` hook, with its reason.
+const MCP_TOOL_FINDING: &str = "an mcp_tool hook, where hooks/hooks.json runs `atlas --hook`; Claude Code reports an error for an mcp_tool hook on every event while atlas's server is not connected";
 
-/// Whether the hook drift is told at SessionStart rather than at a
-/// session's first prompt: the live UserPromptSubmit or SubagentStart is a
-/// command hook (`atlas --hook`, a new process per prompt, which cannot tell
-/// once), and no UserPromptSubmit is an `mcp_tool` hook (a resident server
-/// tells it at the first prompt, so it is not told twice).
-pub fn drift_told_at_session_start(p: &Paths) -> bool {
-    let Ok(d) = load(&p.settings()) else { return false };
-    let live = atlas_hooks(&d.value);
-    let recalling = |e: &str| e == "UserPromptSubmit" || e == "SubagentStart";
-    live.iter().any(|(e, f)| recalling(e) && f.is_none()) && !live.iter().any(|(e, f)| e == "UserPromptSubmit" && f.is_some())
-}
+/// The [`hook_drift`] finding for a command hook where the plugin has an
+/// `mcp_tool` hook (the per-call events), with its reason.
+const COMMAND_FINDING: &str = "a command hook, where hooks/hooks.json has the mcp_tool hook; a command hook starts a process on every tool call, about 90 ms each through Windows' Git Bash";
+
+/// The [`hook_drift`] finding for a command hook beside the `mcp_tool` hook
+/// (PreToolUse, PostToolUse): both run.
+const DOUBLE_FINDING: &str = "a command hook beside the mcp_tool hook; each matching tool call is handled twice, and the command hook starts a process on every call, about 90 ms each through Windows' Git Bash";
+
+/// The note on a drift line with a field finding.
+const FIELD_NOTE: &str = "; a hook missing a field gives atlas less to go on (a PreToolUse without tool_use_id once made the agent cap count agents twice)";
 
 /// The drift of the live user settings' atlas hooks, read from `path`
 /// (a missing or unreadable file has none).
@@ -3546,8 +3578,8 @@ fn ask_answers_missed(settings: &Value) -> bool {
     })
 }
 
-/// The warning for a session's first prompt (or its SessionStart, see
-/// [`drift_told_at_session_start`]) when the live atlas hooks drifted from
+/// The warning for a session's first prompt when the live atlas hooks
+/// drifted from
 /// `hooks/hooks.json`; `None` when they match. Only idea questions
 /// use the Stop hook, so a settings install that lacks it hears nothing unless
 /// `asks_on` (`atlas doctor` still lists it). With `ideas_on`, an
@@ -3562,12 +3594,8 @@ pub fn hook_drift_line(p: &Paths, ideas_on: bool, asks_on: bool) -> Option<Strin
         d.push("PostToolUse: the matcher leaves out AskUserQuestion".to_string());
     }
     (!d.is_empty()).then(|| {
-        // A command hook's finding carries its own reason; the others share
-        // this one.
-        let why = match d.iter().all(|l| l.ends_with(COMMAND_FINDING)) {
-            true => "",
-            false => "; a hook missing a field gives atlas less to go on (a PreToolUse without tool_use_id once made the agent cap count agents twice)",
-        };
+        let fields = d.iter().any(|l| l.contains(": missing ") || l.contains(": extra "));
+        let why = if fields { FIELD_NOTE } else { "" };
         format!("atlas: the atlas hooks in {} differ from the plugin's hooks/hooks.json ({}){why}. Tell the user; `atlas doctor` lists it.", p.settings().display(), d.join("; "))
     })
 }
@@ -3749,6 +3777,9 @@ pub fn doctor_cli(args: &[String], config: Option<&Path>) -> Result<ExitCode, St
         println!("{line}");
     }
     for line in code_lines(config) {
+        println!("{line}");
+    }
+    for line in crate::profile::doctor_lines(config) {
         println!("{line}");
     }
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);

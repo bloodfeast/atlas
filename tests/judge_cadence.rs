@@ -115,15 +115,17 @@ fn explore_every_reads_config() {
     assert!(a.context.contains("explore launch at"), "{}", a.context);
     // Reset: this routed launch and one more, then the explore.
     let a = admitted(&mut h, &f, "", "opus", "medium", "p1");
-    assert!(a.context.contains("(2 routed launches until it)"), "{}", a.context);
+    assert!(a.context.is_empty(), "a routed launch at its pick prints nothing: {}", a.context);
     admitted(&mut h, &f, "", "opus", "medium", "p2");
     let d = denied(&mut h, &f, "", "opus", "medium");
     assert!(d.contains("the explore launch is due"), "{d}");
     // Absent (5): two routed rows leave the explore two launches off.
     let f = fx("tjc-every5", &routed(2));
     let mut h = Hooks::open(f.s.clone()).unwrap();
-    let a = admitted(&mut h, &f, "", "opus", "medium", "p1");
-    assert!(a.context.contains("(2 routed launches until it)"), "{}", a.context);
+    admitted(&mut h, &f, "", "opus", "medium", "p1");
+    admitted(&mut h, &f, "", "opus", "medium", "p2");
+    let d = denied(&mut h, &f, "", "opus", "medium");
+    assert!(d.contains("the explore launch is due"), "{d}");
 }
 
 #[test]

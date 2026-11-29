@@ -1441,6 +1441,20 @@ impl Store {
         self.atlas.setup.sources.iter().filter(|s| self.memsync.as_ref().is_some_and(|m| m.target(&s.name).is_some())).map(|s| s.name.clone()).collect()
     }
 
+    /// Loads the memory tree's encoder, so the first write that rebuilds the
+    /// tree does not. Run off the hook worker.
+    pub fn warm_memory_tree(&mut self) {
+        if let Some(m) = self.memsync.as_mut() {
+            m.warm();
+        }
+    }
+
+    /// The memory tree's encoder is loaded (tests).
+    #[doc(hidden)]
+    pub fn memory_tree_warmed(&self) -> bool {
+        self.memsync.as_ref().is_some_and(|m| m.warmed())
+    }
+
     /// After a source's rows are current: syncs its export when it changed
     /// or has not been checked in this process. Fails open: an error is
     /// printed and the next change tries again.

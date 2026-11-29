@@ -19,6 +19,7 @@ fn setup(app: &Path, other: &Path, db: &Path) -> CodeSetup {
         root: dir.to_path_buf(),
         build_scripts: false,
         scip: Default::default(),
+        cpp: Default::default(),
         exclude: Vec::new(),
     };
     let spec = atlas::config::CodeSpec { roots: vec![root("app", app), root("other", other)], debounce_s: Some(0), ..Default::default() };

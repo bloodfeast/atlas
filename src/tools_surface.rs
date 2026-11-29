@@ -7,6 +7,8 @@
 //! as aliases and whose schemas still check every argument; the whole
 //! reference, every argument described, is one fetched help text
 //! ([`help`]: the resource `atlas://help`, or `note` with `op: "help"`).
+//! The pull profile ([`crate::profile`]) lists the same tools minus `hook`,
+//! with three steering descriptions ([`PULL_DESCRIPTIONS`]).
 //! A child module of `tools`, so it shares the tool definitions.
 
 use crate::json;
@@ -331,6 +333,38 @@ pub(super) const LISTED: &[ToolDef] = &[
     },
 ];
 
+/// The pull profile's steering descriptions (HOOKLESS_DESIGN 2.1): with no
+/// hook to steer, these three carry it; every other description stays terse.
+pub(super) const PULL_DESCRIPTIONS: &[(&str, &str)] = &[
+    (
+        "recall",
+        "Project memory. Call it first in every conversation (no arguments: where the work stands), and before answering anything about this project's past decisions, rules, people or open work. query: words; key: one record whole.",
+    ),
+    (
+        "remember",
+        "File a decision, rule or preference the user states, or a correction to what atlas said, as it happens: one call, one line title, a short body. Pass old:[KEY] when it replaces a record you were shown.",
+    ),
+    ("journal", "Log finished work or an open question for later sessions. lane is optional in this client."),
+];
+
+/// A listed tool's pull description, when it has one.
+pub(super) fn pull_description(name: &str) -> Option<&'static str> {
+    PULL_DESCRIPTIONS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
+}
+
+/// A listed tool's pull schema: its own, except that `journal` does not
+/// require `lane` (a call without one files to `inbox:<client>`).
+pub(super) fn pull_schema(t: &ToolDef) -> Value {
+    let mut v = (t.schema)();
+    if t.name == "journal" {
+        if let Some(r) = v.get("required").and_then(Value::as_array) {
+            let kept: Vec<Value> = r.iter().filter(|x| x.as_str() != Some("lane")).cloned().collect();
+            v["required"] = Value::Array(kept);
+        }
+    }
+    v
+}
+
 /// Where a call goes: the full tool that runs it and its arguments, or
 /// `None` for the help text. A full tool's own name (an alias) runs as is.
 ///
@@ -393,7 +427,7 @@ pub(super) fn route(name: &str, args: &Value) -> Result<Option<(String, Value)>>
 /// its description and every argument described.
 pub fn help() -> String {
     let mut out = String::from(
-        "# atlas tools\n\nAnswers are plain text; `format: \"json\"` gives JSON. A repeated read answers `unchanged since ... #N`, or only the lines that changed: per agent with the hooks on, per server without them (the earlier call may be another agent's); `fresh: true` gives the whole answer. `read_note` takes `lines` (`A-B`) or `budget_tokens`, on a vault or a source. Each op runs the full tool named after it, \
+        "# atlas tools\n\nAnswers are plain text; `format: \"json\"` gives JSON. A repeated read answers `unchanged since ... #N`, or only the lines that changed: per agent with the hooks on, per conversation (a Codex session) or per process (Claude Code) without them, and never for a client that sends no such key; `fresh: true` gives the whole answer. `read_note` takes `lines` (`A-B`) or `budget_tokens`, on a vault or a source. Each op runs the full tool named after it, \
          and every argument of that tool is accepted (the listed schemas name the common ones). The full tool names also \
          work as tool names, for one release.\n\n## Listed tools\n\n",
     );
@@ -452,5 +486,61 @@ mod tests {
             assert!(d.contains(w), "{w} missing from {d:?}");
         }
         assert!(!d.contains('\n') && d.len() < 300, "{} bytes: {d:?}", d.len());
+    }
+
+    use crate::profile::Profile;
+    use crate::tools::tool_list_for;
+
+    fn bytes(p: Profile) -> String {
+        crate::json!({ "tools": tool_list_for(p) }).to_string()
+    }
+
+    /// The golden is origin/main's `tools/list` result (594fd288), captured
+    /// before the profiles were written.
+    #[test]
+    fn the_full_profile_lists_exactly_todays_bytes() {
+        assert_eq!(bytes(Profile::Full), include_str!("tools_list_full.golden.json").trim_end());
+        assert_eq!(crate::tools::tool_list(), tool_list_for(Profile::Full));
+    }
+
+    #[test]
+    fn the_pull_list_hides_hook_and_grows_at_most_600_bytes() {
+        let pull = tool_list_for(Profile::Pull);
+        assert!(pull.iter().all(|t| t["name"].as_str() != Some("hook")));
+        assert_eq!(pull.len() + 1, tool_list_for(Profile::Full).len());
+        let (full, pull) = (bytes(Profile::Full).len(), bytes(Profile::Pull).len());
+        assert!(pull <= full + 600, "pull {pull} bytes, full {full}");
+        // The journal schema takes no lane in pull; full still requires it.
+        let req = |p: Profile| {
+            tool_list_for(p).into_iter().find(|t| t["name"].as_str() == Some("journal")).unwrap()["inputSchema"]["required"].to_string()
+        };
+        assert_eq!(req(Profile::Pull), r#"["entry","text"]"#);
+        assert_eq!(req(Profile::Full), r#"["lane","entry","text"]"#);
+    }
+
+    #[test]
+    fn pull_descriptions_are_the_design_text() {
+        let desc = |p: Profile, n: &str| {
+            tool_list_for(p).into_iter().find(|t| t["name"].as_str() == Some(n)).unwrap()["description"].as_str().unwrap().to_string()
+        };
+        assert_eq!(
+            desc(Profile::Pull, "recall"),
+            "Project memory. Call it first in every conversation (no arguments: where the work stands), and before answering anything about this project's past decisions, rules, people or open work. query: words; key: one record whole."
+        );
+        assert_eq!(
+            desc(Profile::Pull, "remember"),
+            "File a decision, rule or preference the user states, or a correction to what atlas said, as it happens: one call, one line title, a short body. Pass old:[KEY] when it replaces a record you were shown."
+        );
+        assert_eq!(
+            desc(Profile::Pull, "journal"),
+            "Log finished work or an open question for later sessions. lane is optional in this client."
+        );
+        // The rest stay terse, as full's.
+        for t in LISTED.iter().filter(|t| !["recall", "remember", "journal", "hook"].contains(&t.name)) {
+            assert_eq!(desc(Profile::Pull, t.name), t.description);
+        }
+        for t in LISTED {
+            assert_eq!(desc(Profile::Full, t.name), t.description);
+        }
     }
 }

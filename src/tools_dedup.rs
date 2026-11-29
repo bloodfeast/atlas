@@ -21,8 +21,11 @@
 //! the same input at once may swap callers, which is harmless: each was
 //! about to receive the answer to that same call.
 //!
-//! Without the hooks there is no agent identity, and answers are compared
-//! per server process: one server serves a session and all its subagents,
+//! Without the hooks the caller is the call's conversation key
+//! ([`crate::profile::Conversation`]): a session id the call's `_meta`
+//! names (Codex), else the server process for a client known to run one
+//! process per conversation, else none, and then nothing is compared. Per
+//! process, one server serves a session and all its subagents,
 //! so a subagent may be told `unchanged since call #N` of an answer only its
 //! parent holds. That reply always names `fresh: true`, which gives the
 //! whole answer. Once a PreToolUse hook has been seen, a call it did not
@@ -512,5 +515,20 @@ mod tests {
         assert!(!dedupable("recall", true, &json!({"lane": "L"})));
         assert!(dedupable("recall", true, &json!({"key": "k"})));
         assert!(!dedupable("append_to_note", false, &json!({})));
+    }
+
+    /// Two `_meta` sessions are two callers: one's answer is never the
+    /// other's "unchanged since" (see [`crate::profile::Conversation`]).
+    #[test]
+    fn two_meta_sessions_never_share_dedupe() {
+        use crate::profile::Conversation;
+        let mut d = Dedup::default();
+        let (a, b) = (Conversation::Meta("s1".into()).scope().unwrap(), Conversation::Meta("s2".into()).scope().unwrap());
+        let args = json!({"key": "k"});
+        assert_eq!(d.answer(&a, "recall", &args, "x".into(), true), "x");
+        assert!(d.answer(&a, "recall", &args, "x".into(), true).starts_with("unchanged since your call #1"));
+        assert_eq!(d.answer(&b, "recall", &args, "x".into(), true), "x");
+        // Not a hook's `session/` scope, so a PreCompact never forgets it.
+        assert!(!a.contains('/'));
     }
 }

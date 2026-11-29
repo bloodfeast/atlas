@@ -424,3 +424,277 @@ fn the_slug_format_navigates_rebuilds_stably_and_syncs() {
     assert_eq!(sync::drift(&store, &targets).unwrap(), Vec::<String>::new());
     assert_eq!(store.exports_of("beta-new").unwrap(), vec!["memory".to_string()]);
 }
+
+/// Counts the texts the tree's encoder is asked for, across Syncer checks.
+fn counting() -> (std::sync::Arc<std::sync::atomic::AtomicUsize>, Box<tree::Embed<'static>>) {
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = n.clone();
+    (n, Box::new(move |t: &[String]| {
+        c.fetch_add(t.len(), std::sync::atomic::Ordering::SeqCst);
+        tree::lexical_vectors(t)
+    }))
+}
+
+/// tree_vectors_persist_across_rebuilds: placing a leaf by meaning used to
+/// embed every memory on every rebuild.
+#[test]
+fn tree_vectors_persist_across_rebuilds() {
+    let (t, dir) = folder("tree-vecs");
+    let mut settings = Settings::from_config(None, &t.path().join("state").join("index.sqlite")).unwrap();
+    settings.exports = vec![ExportSpec { name: "memory".into(), shape: Shape::MemoryDir, path: "memory".into(), index: "MEMORY.md".into(), handoffs: false, index_cap: None, index_topics: None }];
+    settings.tree = Some(spec());
+    settings.snapshot_secs = 0;
+    let mut syncer = sync::Syncer::new(settings.clone(), &[("memory".into(), dir.clone())]).unwrap();
+    let (n, e) = counting();
+    syncer.set_embedder(e);
+    syncer.check("memory", None).unwrap();
+    assert!(n.load(std::sync::atomic::Ordering::SeqCst) > 0, "the first build embeds");
+    // A new memory no word places: placed by meaning, so embedded.
+    write(&dir.join("wander-new.md"), &mem("wander-new", "the cache eviction bound and cache warmup rule new", "feedback", false, "Body."));
+    n.store(0, std::sync::atomic::Ordering::SeqCst);
+    syncer.check("memory", None).unwrap();
+    assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1, "only the new leaf is embedded");
+    // A fresh process (a new Syncer) finds the vectors in the store.
+    drop(syncer);
+    let mut again = sync::Syncer::new(settings, &[("memory".into(), dir)]).unwrap();
+    let (n2, e2) = counting();
+    again.set_embedder(e2);
+    again.check("memory", None).unwrap();
+    assert_eq!(n2.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing new: nothing embedded");
+}
+
+/// a_lexical_fallback_is_not_cached_under_the_model_key: when the configured
+/// model does not load the tree embeds lexically, and those vectors are not
+/// stored under the real model's key, where they would outlive the failure.
+#[test]
+fn a_lexical_fallback_is_not_cached_under_the_model_key() {
+    let (t, dir) = folder("tree-lexical-cache");
+    let mut settings = Settings::from_config(None, &t.path().join("state").join("index.sqlite")).unwrap();
+    settings.exports = vec![ExportSpec { name: "memory".into(), shape: Shape::MemoryDir, path: "memory".into(), index: "MEMORY.md".into(), handoffs: false, index_cap: None, index_topics: None }];
+    settings.tree = Some(spec());
+    settings.snapshot_secs = 0;
+    settings.model = t.path().join("no-such-model.bin");
+    let mut syncer = sync::Syncer::new(settings.clone(), &[("memory".into(), dir)]).unwrap();
+    syncer.check("memory", None).unwrap();
+    let store = atlas::memory::MemoryStore::open(&settings.store).unwrap();
+    let rows: i64 = store.conn().query_row("SELECT count(*) FROM tree_vec", [], |r| r.get(0)).unwrap_or(0);
+    assert_eq!(rows, 0, "lexical vectors were cached");
+}
+
+/// warming_loads_the_encoder_only_for_a_tree: the re-index thread's warm-up
+/// loads the tree's encoder when a target has a tree, and only then.
+#[test]
+fn warming_loads_the_encoder_only_for_a_tree() {
+    let (t, dir) = folder("tree-warm");
+    let mut settings = Settings::from_config(None, &t.path().join("state").join("index.sqlite")).unwrap();
+    settings.exports = vec![ExportSpec { name: "memory".into(), shape: Shape::MemoryDir, path: "memory".into(), index: "MEMORY.md".into(), handoffs: false, index_cap: None, index_topics: None }];
+    settings.snapshot_secs = 0;
+    settings.model = t.path().join("no-such-model.bin");
+    let mut flat = sync::Syncer::new(settings.clone(), &[("memory".into(), dir.clone())]).unwrap();
+    flat.warm();
+    assert!(!flat.warmed(), "no tree: nothing to load");
+    settings.tree = Some(spec());
+    let mut treed = sync::Syncer::new(settings, &[("memory".into(), dir)]).unwrap();
+    assert!(!treed.warmed());
+    treed.warm();
+    assert!(treed.warmed(), "a tree target loads its encoder at warm-up");
+    assert!(treed.lexical(), "a missing model leaves the lexical fallback marked");
+}
+
+/// A model that loads: lexical vectors plus one dimension, a space of its own.
+fn model_loads(_: &Path, _: usize) -> (Box<tree::Embed<'static>>, bool) {
+    (Box::new(|t: &[String]| tree::lexical_vectors(t).into_iter().map(|mut v| { v.push(0.5); v }).collect()), true)
+}
+
+/// The same model file failing to load this time: the lexical fallback.
+fn model_fails(_: &Path, _: usize) -> (Box<tree::Embed<'static>>, bool) {
+    (Box::new(|t: &[String]| tree::lexical_vectors(t)), false)
+}
+
+/// a_failed_model_load_serves_no_cached_model_vectors: the model file is
+/// unchanged (same cache key) but does not load this time; the tree used to
+/// take cached model vectors for hits beside lexical ones for misses, two
+/// spaces of different dimension in one tree. The tree is given the
+/// fallback's vectors alone, whether the load fails during the rebuild or at
+/// warm-up.
+#[test]
+fn a_failed_model_load_serves_no_cached_model_vectors() {
+    let (t, dir) = folder("tree-lexical-hits");
+    let mut settings = Settings::from_config(None, &t.path().join("state").join("index.sqlite")).unwrap();
+    settings.exports = vec![ExportSpec { name: "memory".into(), shape: Shape::MemoryDir, path: "memory".into(), index: "MEMORY.md".into(), handoffs: false, index_cap: None, index_topics: None }];
+    settings.tree = Some(spec());
+    settings.snapshot_secs = 0;
+    settings.model = t.path().join("model.atm");
+    let lex = tree::lexical_vectors(&["x".to_string()])[0].len();
+    let sources = [("memory".to_string(), dir.clone())];
+    let mut seeded = sync::Syncer::new(settings.clone(), &sources).unwrap();
+    seeded.set_loader(model_loads);
+    seeded.check("memory", None).unwrap();
+    assert_eq!(seeded.tree_dims(), vec![lex + 1], "the model's space");
+    drop(seeded);
+    // A new memory placed by meaning, near cached ones: a miss beside hits.
+    write(&dir.join("wander-new.md"), &mem("wander-new", "the cache eviction bound and cache warmup rule new", "feedback", false, "Body."));
+    let mut failed = sync::Syncer::new(settings.clone(), &sources).unwrap();
+    failed.set_loader(model_fails);
+    failed.check("memory", None).unwrap();
+    assert!(failed.lexical());
+    assert_eq!(failed.tree_dims(), vec![lex], "the load failed during the rebuild: one tree, one space");
+    // Loaded at warm-up, the fallback is known before the rebuild.
+    write(&dir.join("wander-two.md"), &mem("wander-two", "the cache eviction bound and cache warmup rule two", "feedback", false, "Body."));
+    let mut warmed = sync::Syncer::new(settings, &sources).unwrap();
+    warmed.set_loader(model_fails);
+    warmed.warm();
+    warmed.check("memory", None).unwrap();
+    assert_eq!(warmed.tree_dims(), vec![lex], "the load failed at warm-up: one tree, one space");
+}
+
+/// a_settled_tree_is_not_rebuilt_by_a_fresh_process: the first check in a
+/// process (the server's main thread on its first read) rebuilt the tree
+/// whatever the files (every memory read, the plan made, and the encoder
+/// loaded for any new leaf). Files an earlier rebuild found settled are not
+/// rebuilt; other files are.
+#[test]
+fn a_settled_tree_is_not_rebuilt_by_a_fresh_process() {
+    let (t, dir) = folder("tree-settled");
+    let mut settings = Settings::from_config(None, &t.path().join("state").join("index.sqlite")).unwrap();
+    settings.exports = vec![ExportSpec { name: "memory".into(), shape: Shape::MemoryDir, path: "memory".into(), index: "MEMORY.md".into(), handoffs: false, index_cap: None, index_topics: None }];
+    settings.tree = Some(spec());
+    settings.snapshot_secs = 0;
+    settings.model = t.path().join("model.atm");
+    let sources = [("memory".to_string(), dir)];
+    let mut first = sync::Syncer::new(settings.clone(), &sources).unwrap();
+    first.set_loader(model_loads);
+    // The first build writes the tree; the second finds it settled.
+    first.check("memory", Some("fp1".into())).unwrap();
+    first.check("memory", Some("fp1".into())).unwrap();
+    drop(first);
+    let mut fresh = sync::Syncer::new(settings, &sources).unwrap();
+    fresh.set_loader(model_loads);
+    fresh.check("memory", Some("fp1".into())).unwrap();
+    assert!(!fresh.take_rewritten("memory"), "settled files: rebuilt");
+    assert!(!fresh.warmed(), "settled files: the encoder was loaded");
+    // Other files (a new memory, so a rebuild has something to write).
+    write(&sources[0].1.join("settled-new.md"), &mem("settled-new", "a memory added after the tree settled", "feedback", false, "Body."));
+    fresh.check("memory", Some("fp2".into())).unwrap();
+    assert!(fresh.take_rewritten("memory"), "other files: not rebuilt");
+}
+
+/// The settled tree at fingerprint fp1, then a fresh process's check after
+/// `damage` is done to the hub folder: whether that check rebuilt the tree,
+/// and the hub folder's files after it.
+fn settled_then(tag: &str, damage: impl Fn(&Path)) -> (bool, Vec<(String, String)>, Vec<String>, String) {
+    let (t, dir) = folder(tag);
+    let mut settings = Settings::from_config(None, &t.path().join("state").join("index.sqlite")).unwrap();
+    settings.exports = vec![ExportSpec { name: "memory".into(), shape: Shape::MemoryDir, path: "memory".into(), index: "MEMORY.md".into(), handoffs: false, index_cap: None, index_topics: None }];
+    settings.tree = Some(spec());
+    settings.snapshot_secs = 0;
+    settings.model = t.path().join("model.atm");
+    let sources = [("memory".to_string(), dir.clone())];
+    let mut first = sync::Syncer::new(settings.clone(), &sources).unwrap();
+    first.set_loader(model_loads);
+    first.check("memory", Some("fp1".into())).unwrap();
+    first.check("memory", Some("fp1".into())).unwrap();
+    drop(first);
+    damage(&dir.join("index"));
+    let mut fresh = sync::Syncer::new(settings, &sources).unwrap();
+    fresh.set_loader(model_loads);
+    fresh.check("memory", Some("fp1".into())).unwrap();
+    let rebuilt = fresh.take_rewritten("memory");
+    let mut hubs: Vec<(String, String)> = fs::read_dir(dir.join("index")).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read_to_string(e.path()).unwrap_or_default())).collect();
+    hubs.sort();
+    // Links in the root index to hubs that are not on disk.
+    let root = fs::read_to_string(dir.join("MEMORY.md")).unwrap_or_default();
+    let dangling: Vec<String> = root
+        .split("index/")
+        .skip(1)
+        .map(|s| s.chars().take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.')).collect::<String>())
+        .filter(|n| n.ends_with(".md") && !dir.join("index").join(n).exists())
+        .collect();
+    (rebuilt, hubs, dangling, root)
+}
+
+fn first_hub(hubs: &Path) -> PathBuf {
+    let mut v: Vec<PathBuf> = fs::read_dir(hubs).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    v.sort();
+    v.remove(0)
+}
+
+/// The targets of a text's `[title](target)` links.
+fn link_targets(s: &str) -> Vec<String> {
+    s.split("](").skip(1).filter_map(|r| r.split_once(')').map(|(t, _)| t.to_string())).collect()
+}
+
+/// Hub links that name no hub file: the root's `index/x.md` and a hub's
+/// sibling `x.md` (a hub's `../x.md` is a memory, not a hub).
+fn broken_hub_links(hubs: &[(String, String)], root: &str) -> Vec<String> {
+    let has = |n: &str| hubs.iter().any(|(h, _)| h == n);
+    let mut v: Vec<String> = link_targets(root).into_iter().filter_map(|t| t.strip_prefix("index/").map(str::to_string)).filter(|n| !has(n)).collect();
+    for (h, s) in hubs.iter().filter(|(h, _)| h.ends_with(".md")) {
+        v.extend(link_targets(s).into_iter().filter(|t| !t.starts_with("../") && t.ends_with(".md") && !has(t)).map(|t| format!("{h} -> {t}")));
+    }
+    v
+}
+
+/// a_deleted_hub_is_repaired_at_the_same_fingerprint: hubs are the tree's
+/// output and sit outside the source fingerprint; the settled mark covers them.
+/// The rebuild re-derives the hubs from the memories, so the deleted hub's
+/// name need not come back (its group may be named afresh); what must hold
+/// is that no hub link is left broken and every memory it held is linked.
+#[test]
+fn a_deleted_hub_is_repaired_at_the_same_fingerprint() {
+    let (_, hubs0, _, root0) = settled_then("tree-hub-ref", |_| {});
+    assert!(broken_hub_links(&hubs0, &root0).is_empty(), "the reference tree has broken links");
+    assert!(link_targets(&root0).iter().any(|t| t.starts_with("index/")), "the reference root links no hub");
+    // The deleted hub: its name and the memories it linked, read before the delete.
+    let gone = std::cell::RefCell::new((String::new(), Vec::<String>::new()));
+    let (rebuilt, hubs, dangling, root) = settled_then("tree-hub-del", |h| {
+        let p = first_hub(h);
+        let leaves = link_targets(&fs::read_to_string(&p).unwrap()).into_iter().filter(|t| t.starts_with("../")).collect();
+        fs::remove_file(&p).unwrap();
+        *gone.borrow_mut() = (p.file_name().unwrap().to_string_lossy().into_owned(), leaves);
+    });
+    let (name, leaves) = gone.into_inner();
+    // The test deletes a hub that some other file links, or it proves nothing.
+    assert!(hubs0.iter().any(|(_, s)| link_targets(s).contains(&name)) || link_targets(&root0).contains(&format!("index/{name}")), "nothing linked the deleted hub {name}");
+    assert!(!leaves.is_empty(), "the deleted hub {name} linked no memory");
+    let broken = broken_hub_links(&hubs, &root);
+    assert!(broken.is_empty(), "a deleted hub ({name}): links to missing hubs after the check: {broken:?}");
+    let linked: Vec<String> = hubs.iter().flat_map(|(_, s)| link_targets(s)).collect();
+    let lost: Vec<&String> = leaves.iter().filter(|l| !linked.contains(l)).collect();
+    assert!(lost.is_empty(), "a deleted hub ({name}): memories no hub links after the check: {lost:?}");
+    assert!(dangling.is_empty(), "a deleted hub: the root still links {dangling:?}");
+    assert!(rebuilt, "a deleted hub: the tree was served broken");
+}
+
+/// an_edited_hub_is_repaired_at_the_same_fingerprint
+#[test]
+fn an_edited_hub_is_repaired_at_the_same_fingerprint() {
+    let (_, intact, _, _) = settled_then("tree-hub-ref2", |_| {});
+    let (rebuilt, hubs, _, _) = settled_then("tree-hub-edit", |h| {
+        let p = first_hub(h);
+        let mut s = fs::read_to_string(&p).unwrap();
+        s.push_str("\nhand-edited line\n");
+        fs::write(&p, s).unwrap();
+    });
+    assert!(rebuilt, "an edited hub: the tree was served as edited");
+    assert_eq!(hubs, intact, "an edited hub: not restored");
+}
+
+/// a_hub_rewritten_by_an_older_build_is_repaired_at_the_same_fingerprint: an
+/// older build's hubs (other text, one fewer file) at the same fingerprint.
+#[test]
+fn a_hub_rewritten_by_an_older_build_is_repaired_at_the_same_fingerprint() {
+    let (_, _, dangling0, root0) = settled_then("tree-hub-ref3", |_| {});
+    assert!(dangling0.is_empty() && root0.contains("](index/"), "the reference root links no hub");
+    let (rebuilt, _, dangling, _) = settled_then("tree-hub-old", |h| {
+        let p = first_hub(h);
+        fs::write(&p, "# older build\n\nan older layout of this hub\n").unwrap();
+        let mut v: Vec<PathBuf> = fs::read_dir(h).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+        v.sort();
+        if let Some(last) = v.last().filter(|l| **l != p) {
+            fs::remove_file(last).unwrap();
+        }
+    });
+    assert!(rebuilt, "an older build's hubs: served as they were");
+    assert!(dangling.is_empty(), "an older build's hubs: the root still links {dangling:?}");
+}

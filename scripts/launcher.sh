@@ -7,7 +7,31 @@
 # The release script copies this file to bin/atlas beside binaries named
 # atlas-<arch>-<os>, for example atlas-x86_64-unknown-linux-gnu and
 # atlas-aarch64-apple-darwin.
-dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 127
+# Reached through a link (~/.local/bin/atlas, say), the binaries sit beside
+# the file the link names, not beside the link: follow each link first, with
+# `readlink` without -f, which older macOS lacks.
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink -- "$self") || break
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname -- "$self")/$link ;;
+    esac
+done
+# Git Bash on Windows (where Claude Code runs every command hook) finds this
+# script before atlas.exe: hand over at once. No command runs first, since
+# each `$(...)` or `dirname` there is an MSYS2 process start (the `uname`,
+# `dirname` and `cd`/`pwd` below cost a hook about 115 ms there, #446).
+# OSTYPE is bash's own variable; dash and other shells leave it unset.
+case ${OSTYPE:-} in
+    msys* | cygwin*)
+        case $self in
+            */*) exec "${self%/*}/atlas.exe" "$@" ;;
+            *) exec ./atlas.exe "$@" ;;
+        esac
+        ;;
+esac
+dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd) || exit 127
 case "$(uname -s)" in
     # Git Bash on Windows finds this script before atlas.exe on PATH.
     MINGW* | MSYS* | CYGWIN*) exec "$dir/atlas.exe" "$@" ;;

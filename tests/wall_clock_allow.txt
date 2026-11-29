@@ -71,3 +71,6 @@
 3 sleep tests/write_lock_wait.rs -- deadline or budget timed on the real clock, or a fake that is slow by sleeping; to move to an injected clock (virtual time)
 2 elapsed xtask/src/compact_live.rs -- a wall-time bound on work (perf claim); to become a count of work done
 1 sleep xtask/src/memory_eval.rs -- a sleep or poll used to order threads or processes, or a fake that is slow by sleeping; to become a signal, barrier or injected clock
+6 elapsed tests/hook_latency.rs -- an ignored measure that prints times (each hook event by mcp_tool, by command hook and through Git Bash); asserts nothing
+1 sleep tests/hook_latency.rs -- an ignored measure: a wait for the server it started to write its marker
+1 timeout tests/hook_latency.rs -- an ignored measure: a bounded wait for the server it started to answer

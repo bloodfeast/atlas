@@ -2,9 +2,12 @@
 //!
 //! All hook logic is here, behind [`Hooks::handle`], which takes a
 //! [`HookEvent`] and returns a [`HookAnswer`]. Transports are thin adapters
-//! around it: the `hook` MCP tool (Claude Code `mcp_tool` hooks, answered on
-//! the server's hook worker thread), and `atlas --hook` (a command hook
-//! reading the event JSON on stdin). A pipe would be one more adapter.
+//! around it: `atlas --hook` (a command hook reading the event JSON on
+//! stdin), which hands the event to the session's server over its socket
+//! ([`crate::hook_socket`]) or works it in its own process, and the `hook`
+//! MCP tool (the plugin's PreToolUse and PostToolUse `mcp_tool` hooks, and
+//! every `mcp_tool` hook of an older setup). The server answers both on its
+//! hook worker thread, so what it keeps between events is one state.
 //!
 //! What the hooks can see was measured (`docs/design/atlas-c.md`, section 1):
 //! inside a subagent `transcript_path` is the parent's; the subagent's own
@@ -99,6 +102,8 @@ impl Hooks {
     /// (the context cap) would free another session's pending launch (r3 S1).
     /// An empty id would match every pending launch without one.
     pub fn answer_lost(&mut self, ev: &HookEvent) {
+        // The refused launch's dogfood row was never written.
+        self.judge_rows.retain(|r| r.0 != ev.tool_use_id);
         // A subagent's post-compaction card went out on the dropped answer
         // (#295, review S2 of #391): owed again to its next tool call. Its
         // checkpoint is written already and is not written twice.
@@ -1070,16 +1075,22 @@ pub struct Hooks {
     agent_compact: HashMap<String, AgentCompact>,
     /// Transcripts to index into the opt-in transcript source by [Hooks::after].
     transcripts: Vec<PathBuf>,
-    /// Opens the index store over the vaults and sources (R7: an edited
-    /// note or source file is re-indexed at once); None re-indexes code only.
-    index_opener: Option<StoreOpener>,
-    index: Option<crate::store::Store>,
+    /// The thread that re-indexes edited notes (R7), started with the index
+    /// opener at server start; none re-indexes code only.
+    reindexer: Option<crate::reindex::Reindexer>,
+    /// A server holds an admitted launch's dogfood row until its answer is
+    /// sent (the gate may refuse the launch on its budget): (tool use id, log, row).
+    defer_judge_rows: bool,
+    judge_rows: Vec<(String, PathBuf, String, crate::judge_enforce::Admit, String)>,
     /// The folders atlas indexes, for the first-run project offer; None
     /// makes no offer.
     project_roots: Option<Vec<PathBuf>>,
     /// The configured projects, for the project offer of a project-scoped
     /// configuration (it replaces the folder offer there).
     offer_ctx: Option<crate::claude_settings::OfferCtx>,
+    /// The code index's state folder and its code roots whose C++ is asked
+    /// about (`cpp.trust` "ask"): SessionStart's C++ question.
+    cpp_ask: Option<(PathBuf, Vec<(String, PathBuf)>)>,
     /// The repository each session works in (see [`crate::project::Tracker`]).
     tracker: crate::project::Tracker,
     /// The session of the event being handled.
@@ -1093,6 +1104,10 @@ pub struct Hooks {
     /// A command hook's state (one process per event): `drift_told` would
     /// be empty on every prompt, so the drift is told at SessionStart.
     command_hook: bool,
+    /// Whether the client is Claude Code (the default). Another client
+    /// (`atlas --hook --client`) gets none of what only Claude Code's own
+    /// files carry: the settings offer, the status line, the hooks' drift.
+    claude_code: bool,
     /// The records the last answer injected, for the memory eval.
     last: Vec<Injected>,
     /// The vaults and sources, by name, that lines refs resolve against.
@@ -1166,6 +1181,14 @@ pub fn repo_tag(meta: &str, tree: Option<&crate::memory::tree::TreeSpec>) -> Opt
 /// Opens the index store the hook worker re-indexes edited notes and
 /// source files through (given by the server, which knows the vaults).
 pub type StoreOpener = Box<dyn Fn() -> Result<crate::store::Store> + Send>;
+
+/// Appends one dogfood log row; a write error is reported and changes no
+/// decision.
+fn write_judge_row(log: &Path, row: &str) {
+    if let Err(e) = crate::taskjudge::append_line(log, row) {
+        eprintln!("atlas judge log {}: {e}", log.display());
+    }
+}
 
 /// Compiles the Binding block of a brief for the lane it declares: given the
 /// store, the brief and the lane (`""` when it declares none), the block as
@@ -1243,10 +1266,12 @@ impl Hooks {
             edited: Vec::new(),
             agent_compact: HashMap::new(),
             transcripts: Vec::new(),
-            index_opener: None,
-            index: None,
+            reindexer: None,
+            defer_judge_rows: false,
+            judge_rows: Vec::new(),
             project_roots: None,
             offer_ctx: None,
+            cpp_ask: None,
             unattended: false,
             tracker: crate::project::Tracker::default(),
             session: String::new(),
@@ -1255,6 +1280,7 @@ impl Hooks {
             misses: crate::compact::MissTracker::default(),
             drift_told: HashSet::new(),
             command_hook: false,
+            claude_code: true,
             last: Vec::new(),
             roots: Vec::new(),
             orch: crate::orchestrate::Agents::default(),
@@ -1531,8 +1557,30 @@ impl Hooks {
     /// Gives the hook state the index store's opener, so an edited note or
     /// source file is re-indexed at once (see [Hooks::after]).
     pub fn set_index_opener(&mut self, f: Option<StoreOpener>) {
-        self.index_opener = f;
-        self.index = None;
+        // The thread starts now: it opens its store and warms the tree's
+        // encoder before the first note is written. A replaced one drains
+        // and joins as it drops.
+        self.reindexer = f.map(crate::reindex::Reindexer::spawn);
+    }
+
+    /// Takes the re-index thread out of a hook state about to be dropped
+    /// after a panic: dropping it would wait, on the hook worker, for its
+    /// queue to drain. The reopened state gets it back ([`Hooks::set_reindexer`]).
+    pub(crate) fn take_reindexer(&mut self) -> Option<crate::reindex::Reindexer> {
+        self.reindexer.take()
+    }
+
+    /// Gives a reopened hook state the running re-index thread.
+    pub(crate) fn set_reindexer(&mut self, r: crate::reindex::Reindexer) {
+        self.reindexer = Some(r);
+    }
+
+    /// Waits until the notes sent to the re-indexer are indexed (tests).
+    #[doc(hidden)]
+    pub fn settle_reindex(&self) {
+        if let Some(r) = &self.reindexer {
+            r.settle();
+        }
     }
 
     /// Work that waits until the hook's answer is sent: re-indexing the files
@@ -1541,6 +1589,13 @@ impl Hooks {
     /// vault or source is rescanned. Fails open: an error is logged as a miss
     /// and nothing else happens; the edit itself was never held.
     pub fn after(&mut self) {
+        // What the re-indexer thread could not do since the last event.
+        let failed = self.reindexer.as_ref().map(crate::reindex::Reindexer::errors).unwrap_or_default();
+        for (path, e) in failed {
+            eprintln!("atlas reindex {path}: {e}");
+            self.router.miss_text(&format!("reindex {path}"), &e);
+        }
+        crate::hook_gate::phase("after/spool");
         if !self.starts_owed.is_empty() {
             self.record_starts();
         }
@@ -1549,7 +1604,9 @@ impl Hooks {
             self.refresh_restart_point();
         }
         self.file_ideas();
+        crate::hook_gate::phase("after/transcripts");
         self.index_transcripts();
+        crate::hook_gate::phase("after/reindex");
         let mut edited = std::mem::take(&mut self.edited).into_iter();
         while let Some(path) = edited.next() {
             match self.reindex(&path) {
@@ -1606,22 +1663,10 @@ impl Hooks {
         if !path.ends_with(".md") {
             return Ok(());
         }
-        let Some(open) = &self.index_opener else { return Ok(()) };
-        if self.index.is_none() {
-            self.index = Some(open()?);
-        }
-        let Some(store) = self.index.as_mut() else { return Ok(()) };
-        // Compared canonical: a root may be stored in another spelling
-        // (`\\?\`, case, separators, a link) than the tool wrote the path in.
-        let p = crate::project::path_key(Path::new(path));
-        let under = |root: &Path| crate::project::key_within(&p, &crate::project::path_key(root));
-        if store.vaults().all().iter().any(|v| under(&v.root)) {
-            store.rescan()?;
-        }
-        let names: Vec<String> = store.sources().iter().filter(|s| under(&s.root)).map(|s| s.name.clone()).collect();
-        if !names.is_empty() {
-            let only: Vec<&str> = names.iter().map(String::as_str).collect();
-            store.rescan_sources(Some(&only))?;
+        // A note's rescan can rebuild the memory tree (seconds): its own
+        // thread does it, and this worker answers the next hook meanwhile.
+        if let Some(r) = &self.reindexer {
+            r.send(path);
         }
         Ok(())
     }
@@ -1654,6 +1699,12 @@ impl Hooks {
         self.set_binding(Some(binding_compiler()));
     }
 
+    /// Turns on SessionStart's question about unapproved C++ databases
+    /// (see [`crate::cpp_trust::session_line`]).
+    pub fn set_cpp_ask(&mut self, state: PathBuf, roots: Vec<(String, PathBuf)>) {
+        self.cpp_ask = Some((state, roots));
+    }
+
     /// Turns on the project offer of a project-scoped configuration.
     pub fn set_offer_ctx(&mut self, ctx: Option<crate::claude_settings::OfferCtx>) {
         self.offer_ctx = ctx;
@@ -1680,11 +1731,18 @@ impl Hooks {
         self.offer = p;
     }
 
+    /// Marks the client as one other than Claude Code (see
+    /// [`crate::clients`]): its sessions are not offered Claude Code
+    /// settings, and Claude Code's status line and hooks are left alone.
+    pub fn set_other_client(&mut self) {
+        self.claude_code = false;
+    }
+
     /// The hook drift warning, when the live atlas hooks differ from
     /// hooks/hooks.json (see [`crate::claude_settings::hook_drift_line`]).
     fn drift_line(&self) -> Option<String> {
         let (ideas_on, asks_on) = (self.ideas.is_some(), self.ideas.as_ref().is_some_and(crate::ideas::Live::asks));
-        self.offer.as_ref().and_then(|p| crate::claude_settings::hook_drift_line(p, ideas_on, asks_on))
+        self.offer.as_ref().filter(|_| self.claude_code).and_then(|p| crate::claude_settings::hook_drift_line(p, ideas_on, asks_on))
     }
 
     /// Loads what the first recall would (the term frequencies, the model
@@ -2152,12 +2210,12 @@ impl Hooks {
                     };
                     // Enforced: the pick (or the reason) the enforced judge scored.
                     let scored =
-                        scored.or_else(|| judged.as_ref().map(|j| j.pick.clone().ok_or_else(|| j.unavailable.clone().unwrap_or_default())));
+                        scored.or_else(|| judged.as_ref().map(|(_, j)| j.pick.clone().ok_or_else(|| j.unavailable.clone().unwrap_or_default())));
                     if a.deny.is_none() && self.settings.orchestrate.judge.enabled {
                         self.judge_launch(ev, brief, scored.as_ref(), &mut a);
                     }
-                    if let Some(j) = judged.take().filter(|_| a.deny.is_none()) {
-                        self.judge_admitted(ev, brief, &j, &mut a);
+                    if let Some((kind, j)) = judged.take().filter(|_| a.deny.is_none()) {
+                        self.judge_admitted(ev, brief, kind, &j, &mut a);
                     }
                     if a.deny.is_none() {
                         crate::worktree_ledger::hook(&self.store, &self.settings, ev, brief);
@@ -2309,17 +2367,18 @@ impl Hooks {
                 let asks = !self.unattended && !matches!(ev.source.as_str(), "resume" | "compact");
                 // The status line badge follows atlas to its new version
                 // folder, silently (#194, ruling (a)).
-                if let (Some(p), Some(exe)) = (self.offer.as_ref(), crate::claude_settings::badge_exe()) {
+                if let (Some(p), Some(exe), true) = (self.offer.as_ref(), crate::claude_settings::badge_exe(), self.claude_code) {
                     crate::claude_settings::repair_statusline(p, &exe);
                 }
-                if let Some(line) = self.offer.as_ref().filter(|_| asks).and_then(crate::claude_settings::session_start_line) {
+                if let Some(line) = self.offer.as_ref().filter(|_| asks && self.claude_code).and_then(crate::claude_settings::session_start_line) {
                     a.context = line;
                 }
                 // Per folder: whether to add this project as a source (or,
                 // with projects, its repositories as a project).
                 let mut lines: Vec<String> = Vec::new();
                 // Per user: whether to work in orchestrated mode.
-                lines.extend(self.offer.as_ref().filter(|_| asks).and_then(crate::claude_settings::orchestrate_line));
+                // Agent caps count Claude Code's launches only (see crate::clients).
+                lines.extend(self.offer.as_ref().filter(|_| asks && self.claude_code).and_then(crate::claude_settings::orchestrate_line));
                 match (self.offer.as_ref(), self.offer_ctx.as_ref()) {
                     (Some(p), Some(ctx)) if ctx.scoped => {
                         let cwd = Path::new(&ev.cwd);
@@ -2352,6 +2411,11 @@ impl Hooks {
                     }
                     _ => {}
                 }
+                // Per code root: whether to approve a C++ database the indexer
+                // found unapproved, once per content.
+                if asks {
+                    lines.extend(self.cpp_ask.as_ref().and_then(|(state, roots)| crate::cpp_trust::session_line(state, roots, Path::new(&ev.cwd))));
+                }
                 for line in lines {
                     if !a.context.is_empty() {
                         a.context.push(' ');
@@ -2367,18 +2431,8 @@ impl Hooks {
                     a.context.push_str(&line);
                 }
                 let fresh = ev.source == "startup" || ev.source == "clear";
-                // Hook drift, once a session, when no prompt will tell it: a
-                // recalling event routed to a command hook, and no mcp_tool
-                // UserPromptSubmit (a resident server tells it at the first
-                // prompt). A line of its own, outside the questions' budget.
-                if fresh && self.offer.as_ref().is_some_and(crate::claude_settings::drift_told_at_session_start) {
-                    if let Some(line) = self.drift_line() {
-                        if !a.context.is_empty() {
-                            a.context.push('\n');
-                        }
-                        a.context.push_str(&line);
-                    }
-                }
+                // Hook drift is told at the session's first prompt, by the
+                // server the hook hands its prompts to (Windows too).
                 // A new or cleared session: where the work stands
                 // (`memory.resume_card`). Compaction has its own card. The
                 // card is advisory: a store error loses it, not the lines
@@ -3550,7 +3604,7 @@ impl Hooks {
             }
         };
         let f = |k: &str| ev.tool_input.get(k).and_then(Value::as_str).unwrap_or("");
-        let kind = crate::taskjudge::launch_kind(brief, f("subagent_type"), f("description"));
+        let kind = crate::judge_enforce::kind_of(&self.settings.orchestrate, brief, f("subagent_type"), f("isolation"));
         let pick = crate::taskjudge::judge(&cells, brief, kind);
         // The primary pick: the classifier's when it scored (S1), else rule A.
         let class = match scored {
@@ -3619,7 +3673,7 @@ impl Hooks {
     ) -> Option<std::result::Result<crate::taskjudge::ClassPick, String>> {
         let s = self.settings.orchestrate.judge.classifier.clone();
         let f = |k: &str| ev.tool_input.get(k).and_then(Value::as_str).unwrap_or("");
-        let kind = crate::taskjudge::launch_kind(brief, f("subagent_type"), f("description"));
+        let kind = crate::judge_enforce::kind_of(&self.settings.orchestrate, brief, f("subagent_type"), f("isolation"));
         let cache = crate::taskjudge::score_cache(&self.settings.store);
         let r = crate::taskjudge::classify_with(&s, brief, kind, cache.as_deref(), &mut |_| {
             Err("this brief is not in the score cache and the launch hook does not embed; run note op=judge on the launch prompt before the launch".into())
@@ -3644,36 +3698,40 @@ impl Hooks {
     /// builder launch, `Err` with the denial text. Scores with
     /// [`crate::taskjudge::classify_with`], the function `note op=judge`
     /// uses, through the same score cache; the encoder loads only on a miss.
-    fn enforce_judge(&mut self, ev: &HookEvent, brief: &str) -> std::result::Result<Option<crate::judge_enforce::Admit>, String> {
+    fn enforce_judge(&mut self, ev: &HookEvent, brief: &str) -> std::result::Result<Option<(&'static str, crate::judge_enforce::Admit)>, String> {
         let f = |k: &str| ev.tool_input.get(k).and_then(Value::as_str).unwrap_or("");
-        if held_builder(&self.settings.orchestrate, brief, f("subagent_type"), f("isolation")).is_none() {
-            return Ok(None);
-        }
+        let kind = crate::judge_enforce::kind_of(&self.settings.orchestrate, brief, f("subagent_type"), f("isolation"));
         let s = self.settings.orchestrate.judge.classifier.clone();
         let cache = crate::taskjudge::score_cache(&self.settings.store);
-        if s.source == crate::taskjudge::ScoreSource::Head {
+        // A launch that names no brief is not scored, so no encoder loads.
+        if s.source == crate::taskjudge::ScoreSource::Head && crate::taskjudge::names_brief_for(&crate::taskjudge::strip_judge(brief), kind)
+        {
             self.load_model();
         }
         let mut sem = self.sem.as_mut();
-        let scored = crate::taskjudge::classify_with(&s, brief, "builder", cache.as_deref(), &mut |text| {
+        let scored = crate::taskjudge::classify_with(&s, brief, kind, cache.as_deref(), &mut |text| {
             let sem = sem.as_deref_mut().ok_or_else(|| "no encoder is loaded (semantic.model)".to_string())?;
             let m = sem.model.clone();
             crate::taskjudge::encoder_fits(&m)?;
             Ok(crate::taskjudge::input_vector(&m, text, &mut sem.scratch))
         });
-        let counter = crate::judge_enforce::Counter::open(&self.settings.store, self.settings.orchestrate.judge.log.as_deref());
         let ask = crate::judge_enforce::ask(brief);
         // A launch the classifier could not score is denied with the reason;
         // a Brandon-named or speculative one is admitted at its pair and
         // logged with the reason (decide).
         let scored = scored.and_then(|p| p.ok_or_else(|| "the classifier is off (orchestrate.judge.classifier.enabled)".to_string()));
+        // Every other kind has its own rule, no explore and no counter.
+        if kind != crate::judge_enforce::BUILDER {
+            return crate::judge_enforce::decide_other(kind, scored, &ask, f("model"), f("effort")).map(|a| Some((kind, a)));
+        }
+        let counter = crate::judge_enforce::Counter::open(&self.settings.store, self.settings.orchestrate.judge.log.as_deref());
         let spec = self
             .settings
             .orchestrate
             .judge
             .speculative
             .as_ref()
-            .filter(|_| crate::taskjudge::read_brief(brief).ok().flatten().is_some_and(|b| b.header.speculative()));
+            .filter(|_| crate::taskjudge::read_brief_for(brief, kind).ok().flatten().is_some_and(|b| b.header.speculative()));
         // The lane's last row is read only for a climb or a continue.
         let j = &self.settings.orchestrate.judge;
         let last = match ask {
@@ -3684,29 +3742,64 @@ impl Hooks {
             _ => Err("not read".into()),
         };
         let ctx = crate::judge_enforce::Ctx { since: counter.since, every: j.explore_every(), last, speculative: spec };
-        crate::judge_enforce::decide(scored, &s.map, &ask, f("model"), f("effort"), &ctx).map(Some)
+        crate::judge_enforce::decide(scored, &s.map, &ask, f("model"), f("effort"), &ctx).map(|a| Some((kind, a)))
     }
 
     /// An admitted enforced-judge launch: its context line, one dogfood log
     /// row, and the explore counter moved. A write error is reported and
     /// changes no decision.
-    fn judge_admitted(&mut self, ev: &HookEvent, brief: &str, j: &crate::judge_enforce::Admit, a: &mut HookAnswer) {
+    fn judge_admitted(&mut self, ev: &HookEvent, brief: &str, kind: &str, j: &crate::judge_enforce::Admit, a: &mut HookAnswer) {
         let log = self.settings.orchestrate.judge.log.clone();
-        let mut counter = crate::judge_enforce::Counter::open(&self.settings.store, log.as_deref());
-        counter.count(j);
-        if !a.context.is_empty() {
-            a.context.push('\n');
+        if !j.line.is_empty() {
+            if !a.context.is_empty() {
+                a.context.push('\n');
+            }
+            a.context.push_str(&j.line);
         }
-        a.context.push_str(&j.line);
         let Some(log) = log else {
             eprintln!("atlas judge: enforced with no orchestrate.judge.log; no row written");
+            // Only a builder launch moves the explore counter.
+            if kind == crate::judge_enforce::BUILDER {
+                crate::judge_enforce::Counter::open(&self.settings.store, None).count(j);
+            }
             return;
         };
         let lane = brief_lane(brief, &[]).unwrap_or_default();
-        let named = crate::taskjudge::brief_path(&crate::taskjudge::strip_judge(brief)).map(|p| p.display().to_string()).unwrap_or_default();
-        let row = crate::judge_enforce::row(&crate::memory::now(), &lane, &named, j, &ev.tool_use_id);
-        if let Err(e) = crate::taskjudge::append_line(&log, &row) {
-            eprintln!("atlas judge log {}: {e}", log.display());
+        let named = crate::taskjudge::brief_path_for(&crate::taskjudge::strip_judge(brief), kind).map(|p| p.display().to_string()).unwrap_or_default();
+        let row = crate::judge_enforce::row(&crate::memory::now(), &lane, kind, &named, j, &ev.tool_use_id);
+        if self.defer_judge_rows && !ev.tool_use_id.is_empty() {
+            self.judge_rows.push((ev.tool_use_id.clone(), log, row, j.clone(), kind.to_string()));
+            return;
+        }
+        self.write_and_count(&log, &row, j, kind);
+    }
+
+    /// Writes an admitted launch's row and moves the explore counter with it
+    /// (a launch whose row is held and then dropped by `answer_lost` never
+    /// counts). The counter is read first: a file-less counter seeds from
+    /// the log, which must not hold this row yet.
+    /// Only a builder row moves the counter; every kind's row is written.
+    fn write_and_count(&self, log: &Path, row: &str, j: &crate::judge_enforce::Admit, kind: &str) {
+        let mut counter = crate::judge_enforce::Counter::open(&self.settings.store, Some(log));
+        write_judge_row(log, row);
+        if kind == crate::judge_enforce::BUILDER {
+            counter.count(j);
+        }
+    }
+
+    /// Makes a server hold admitted launches' dogfood rows until
+    /// [`Hooks::answer_won`]: a launch the gate then refuses leaves no row.
+    pub fn defer_judge_rows(&mut self) {
+        self.defer_judge_rows = true;
+    }
+
+    /// The answer to `ev` was sent: the dogfood row of the launch it admitted
+    /// is written (see [`Hooks::defer_judge_rows`]).
+    pub fn answer_won(&mut self, ev: &HookEvent) {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.judge_rows).into_iter().partition(|r| r.0 == ev.tool_use_id);
+        self.judge_rows = rest;
+        for (_, log, row, admit, kind) in mine {
+            self.write_and_count(&log, &row, &admit, &kind);
         }
     }
 

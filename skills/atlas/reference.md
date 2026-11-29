@@ -60,6 +60,7 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `code.indexers`
 - `code.roots`
 - `code.roots[].build_scripts`
+- `code.roots[].cpp`
 - `code.roots[].exclude`
 - `code.roots[].name`
 - `code.roots[].root`
@@ -248,6 +249,8 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `pr_events.lane`
 - `pr_events.port`
 - `pr_events.repos`
+- `profiles`
+- `profiles.by_client`
 - `project_tracking`
 - `project_tracking.atlassian`
 - `project_tracking.atlassian.writes.confluence`
@@ -339,9 +342,16 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `worktrees.quiet_minutes`
 - `worktrees.target_dirs`
 
+## atlas's questions and the user's configuration
+
+- **Ask a session-start question first.** A line from atlas at session start (a project or vault to add, a setting offered, orchestrated mode, a C++ database to approve) is asked in one line at the start of the first reply, then the task is done. Run the command the line names only on the user's answer.
+- **The configuration is the user's.** Never edit `atlas.json` or a project file by hand to add a root, raise a root's C++ trust, or work around a refusal or a "scan only" note. A project's repositories are its code roots already. Say what is missing, and let the user decide.
+- **C++ is approved by the user.** scip-clang runs (and clangd reads) the compilers `compile_commands.json` names, so `atlas trust cpp ROOT` is the user's command: when atlas's line asks, tell them, with ROOT the code root's name the line gives (not a folder); never run it. Without that line there is nothing to approve. The database must be a regular file in the unit's folder (a symlink, or one only in a build folder, is not read). Until it is approved, and again after it changes, C++ is only scanned: definitions without references.
+- **A running server keeps its configuration.** After a change, the hooks read the new one at once; the MCP server reads it, and picks its project, only when the client reconnects (`/mcp` in Claude Code, `/reload` in OpenCode, whose background service keeps the server when the terminal closes).
+
 ## atlas tools
 
-Answers are plain text; `format: "json"` gives JSON. A repeated read answers `unchanged since ... #N`, or only the lines that changed: per agent with the hooks on, per server without them (the earlier call may be another agent's); `fresh: true` gives the whole answer. `read_note` takes `lines` (`A-B`) or `budget_tokens`, on a vault or a source. Each op runs the full tool named after it, and every argument of that tool is accepted (the listed schemas name the common ones). The full tool names also work as tool names, for one release.
+Answers are plain text; `format: "json"` gives JSON. A repeated read answers `unchanged since ... #N`, or only the lines that changed: per agent with the hooks on, per conversation (a Codex session) or per process (Claude Code) without them, and never for a client that sends no such key; `fresh: true` gives the whole answer. `read_note` takes `lines` (`A-B`) or `budget_tokens`, on a vault or a source. Each op runs the full tool named after it, and every argument of that tool is accepted (the listed schemas name the common ones). The full tool names also work as tool names, for one release.
 
 ### Listed tools
 
@@ -500,7 +510,8 @@ The task judge's model and effort pick for an agent launch prompt, scored from t
 - `prompt` string, required: The launch prompt.
 - `kind` string (reviewer, builder, research, other)
 - `subagent_type` string
-- `description` string: The launch's description.
+- `isolation` string: The launch's isolation, e.g. worktree (a worktree agent is a builder).
+- `description` string: The launch's description (accepted, not read: a description is never read as a kind).
 
 #### track_write
 

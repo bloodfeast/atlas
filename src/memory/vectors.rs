@@ -17,7 +17,7 @@
 //!   thread ([`spawn_embedder`]); until a record has a vector, the gate
 //!   judges it lexically alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -293,6 +293,120 @@ impl RecVecs {
     }
 }
 
+/// The tree's text vectors, cached in the store by encoder key and the
+/// text's SHA-256: a rebuild after one new memory embeds that memory only
+/// (placing a leaf by meaning embedded every memory, on every rebuild).
+/// A row is immutable, like `rec_vec`; the key names the encoder.
+#[derive(Default)]
+pub struct TreeVecs {
+    known: HashMap<String, Vec<f32>>,
+    fresh: Vec<String>,
+}
+
+/// The table. A (key, sha) row is immutable.
+pub const TREE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS tree_vec(model TEXT NOT NULL, sha TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(model, sha)) WITHOUT ROWID;";
+
+impl TreeVecs {
+    /// The cached vectors for `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::StoreTooNew`] or [`crate::Error::Db`].
+    pub fn load(store: &MemoryStore, key: &str) -> Result<TreeVecs> {
+        super::guarded(store.conn(), store.path(), || {
+            store.conn().execute_batch(TREE_SCHEMA)?;
+            Ok(())
+        })?;
+        let mut st = store.conn().prepare_cached("SELECT sha, vec FROM tree_vec WHERE model = ?1")?;
+        let rows = st.query_map([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut known = HashMap::new();
+        for r in rows {
+            let (sha, blob) = r?;
+            known.insert(sha, blob.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect());
+        }
+        Ok(TreeVecs { known, fresh: Vec::new() })
+    }
+
+    /// Vectors for `texts`: a cached one is reused, the rest are embedded
+    /// together by `inner` (not called when all are cached).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Db`] when `inner` returns a vector count other than
+    /// the texts it was given (nothing from that batch is cached).
+    pub fn embed(&mut self, texts: &[String], inner: &mut dyn FnMut(&[String]) -> Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>> {
+        let shas: Vec<String> = texts.iter().map(|t| crate::sha256::hex(t.as_bytes())).collect();
+        let mut miss: Vec<usize> = Vec::new();
+        let mut seen = HashSet::new();
+        for (i, s) in shas.iter().enumerate() {
+            if !self.known.contains_key(s) && seen.insert(s.clone()) {
+                miss.push(i);
+            }
+        }
+        if !miss.is_empty() {
+            let todo: Vec<String> = miss.iter().map(|&i| texts[i].clone()).collect();
+            let out = inner(&todo);
+            if out.len() != todo.len() {
+                return Err(crate::Error::Db(format!("tree encoder returned {} vectors for {} texts", out.len(), todo.len())));
+            }
+            for (&i, v) in miss.iter().zip(out) {
+                self.fresh.push(shas[i].clone());
+                self.known.insert(shas[i].clone(), v);
+            }
+        }
+        Ok(shas.iter().map(|s| self.known.get(s).cloned().unwrap_or_default()).collect())
+    }
+
+    /// Deletes the rows of `key` whose text hash is not in `live` (a memory
+    /// edited or removed) and every row of another tree encoder's key
+    /// (`tree1:` prefix). Returns the rows deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::StoreTooNew`] (nothing deleted), or [`crate::Error::Db`].
+    pub fn prune(&mut self, store: &MemoryStore, key: &str, live: &HashSet<String>) -> Result<usize> {
+        let stale: Vec<String> = self.known.keys().filter(|s| !live.contains(*s)).cloned().collect();
+        let n = super::guarded(store.conn(), store.path(), || {
+            store.conn().execute_batch(TREE_SCHEMA)?;
+            let mut n = store.conn().execute("DELETE FROM tree_vec WHERE model LIKE 'tree1:%' AND model <> ?1", [key])?;
+            let mut st = store.conn().prepare_cached("DELETE FROM tree_vec WHERE model = ?1 AND sha = ?2")?;
+            for sha in &stale {
+                n += st.execute(params![key, sha])?;
+            }
+            Ok(n)
+        })?;
+        for s in &stale {
+            self.known.remove(s);
+        }
+        Ok(n)
+    }
+
+    /// Stores the vectors embedded since the load. A row another process
+    /// stored meanwhile is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::StoreTooNew`] (nothing written), or [`crate::Error::Db`].
+    pub fn save(&mut self, store: &MemoryStore, key: &str) -> Result<()> {
+        if self.fresh.is_empty() {
+            return Ok(());
+        }
+        super::guarded(store.conn(), store.path(), || {
+            store.conn().execute_batch(TREE_SCHEMA)?;
+            let mut st = store.conn().prepare_cached("INSERT OR IGNORE INTO tree_vec(model, sha, vec) VALUES(?1, ?2, ?3)")?;
+            for sha in &self.fresh {
+                if let Some(v) = self.known.get(sha) {
+                    let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    st.execute(params![key, sha, blob])?;
+                }
+            }
+            Ok(())
+        })?;
+        self.fresh.clear();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod immutable_tests {
     use super::*;
@@ -358,5 +472,42 @@ mod storeguard_tests {
         assert_eq!(dump(store.conn()), before, "the stale vector stays");
         store.conn().execute_batch(&format!("PRAGMA user_version = {};", super::super::SCHEMA_VERSION)).unwrap();
         assert_eq!(prune(&store, "m").unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    fn texts(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Rows for a text that no memory holds any more, and rows of another
+    /// encoder's key, are pruned; the live ones stay.
+    #[test]
+    fn stale_tree_vectors_are_pruned() {
+        let store = MemoryStore::in_memory().unwrap();
+        let mut cache = TreeVecs::load(&store, "tree1:1:1").unwrap();
+        let mut inner = |m: &[String]| m.iter().map(|_| vec![1.0f32, 0.0]).collect::<Vec<_>>();
+        cache.embed(&texts(&["old text", "live text"]), &mut inner).unwrap();
+        cache.save(&store, "tree1:1:1").unwrap();
+        let mut other = TreeVecs::load(&store, "tree1:2:2").unwrap();
+        other.embed(&texts(&["x"]), &mut inner).unwrap();
+        other.save(&store, "tree1:2:2").unwrap();
+        let live: HashSet<String> = [crate::sha256::hex(b"live text")].into_iter().collect();
+        let mut cur = TreeVecs::load(&store, "tree1:1:1").unwrap();
+        assert_eq!(cur.prune(&store, "tree1:1:1", &live).unwrap(), 2, "one stale sha and one other key");
+        let left: i64 = store.conn().query_row("SELECT count(*) FROM tree_vec", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1);
+    }
+
+    /// A short batch from the encoder is an error, not misaligned vectors.
+    #[test]
+    fn a_short_batch_is_an_error() {
+        let store = MemoryStore::in_memory().unwrap();
+        let mut cache = TreeVecs::load(&store, "k").unwrap();
+        let mut short = |_: &[String]| vec![vec![1.0f32]];
+        assert!(cache.embed(&texts(&["a", "b"]), &mut short).is_err());
     }
 }

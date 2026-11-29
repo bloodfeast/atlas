@@ -32,7 +32,7 @@
 //! [`drift`] reports, without writing, what a sync would do: `--recall-check`
 //! counts every line as a miss.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -758,6 +758,59 @@ pub fn sync(store: &mut MemoryStore, t: &Target) -> Result<Report> {
     Ok(rep)
 }
 
+/// Names the tree encoder for the vector cache without loading it: the
+/// model file's size and time, and the embedding text's version.
+fn tree_key(model: &Path) -> String {
+    let m = std::fs::metadata(model).ok();
+    let secs = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    format!("tree1:{}:{secs}", m.map_or(0, |m| m.len()))
+}
+
+/// The memory-store key of an export's settled-tree mark.
+fn tree_meta_key(export: &str) -> String {
+    format!("tree:{export}")
+}
+
+/// What a tree rebuild that wrote nothing was settled over: the source's
+/// fingerprint, the index file, the tree settings, the encoder's cache key
+/// and this build of atlas. Any of them changing rebuilds the tree.
+fn settled_mark(fp: &str, t: &Target, tr: &TreeSpec, key: &str) -> String {
+    crate::sha256::hex(format!("{fp}\n{}\n{tr:?}\n{key}\n{}\n{}", t.spec.index, env!("CARGO_PKG_VERSION"), hubs_hash(&t.path, tr)).as_bytes())
+}
+
+/// A hash of the tree's own output, the hub files (they sit outside the
+/// source fingerprint): a hub deleted, edited or rewritten by another build
+/// changes it, so the tree is rebuilt rather than served broken. One
+/// directory read, no encoder.
+fn hubs_hash(dir: &Path, tr: &TreeSpec) -> String {
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir.join(&tr.hub_dir))
+        .map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap_or_default())).collect())
+        .unwrap_or_default();
+    files.sort();
+    let mut h = String::new();
+    for (name, body) in &files {
+        h.push_str(name);
+        h.push('\n');
+        h.push_str(&crate::sha256::hex(body));
+        h.push('\n');
+    }
+    crate::sha256::hex(h.as_bytes())
+}
+
+/// Loads the tree encoder for a model file: the encoder, and whether the
+/// model itself loaded (false: the lexical fallback).
+pub type Loader = fn(&Path, usize) -> (Box<tree::Embed<'static>>, bool);
+
+/// The tree's encoder, loaded on first use; a load that falls back to the
+/// lexical encoder marks `lexical`.
+fn encoder<'a>(slot: &'a mut Option<Box<tree::Embed<'static>>>, lexical: &mut bool, load: Loader, model: &Path, threads: usize) -> &'a mut Box<tree::Embed<'static>> {
+    slot.get_or_insert_with(|| {
+        let (e, loaded) = load(model, threads);
+        *lexical = !loaded;
+        e
+    })
+}
+
 /// The sync state an index store carries: the targets, the memory store
 /// (opened on the first sync that needs it) and, per source, the
 /// fingerprint this process last found in step, so an unchanged source
@@ -770,8 +823,14 @@ pub struct Syncer {
     reports: Vec<Report>,
     /// The tree's embedder, loaded on its first use.
     embed: Option<Box<tree::Embed<'static>>>,
+    /// The loaded encoder is the lexical fallback: its vectors are not cached.
+    lexical: bool,
+    /// Loads the tree's encoder ([`tree::embedder_checked`]; tests swap it).
+    load: Loader,
     /// Sources whose tree rebuild wrote files since the last call.
     rewritten: HashSet<String>,
+    /// The vector dimensions the last tree rebuild was given (tests).
+    tree_dims: BTreeSet<usize>,
 }
 
 impl Syncer {
@@ -779,7 +838,57 @@ impl Syncer {
     /// maps to a source.
     pub fn new(settings: Settings, sources: &[(String, PathBuf)]) -> Option<Syncer> {
         let targets = targets(&settings, sources);
-        (!targets.is_empty()).then(|| Syncer { settings, targets, store: None, checked: HashMap::new(), reports: Vec::new(), embed: None, rewritten: HashSet::new() })
+        (!targets.is_empty()).then(|| Syncer { settings, targets, store: None, checked: HashMap::new(), reports: Vec::new(), embed: None, lexical: false, load: tree::embedder_checked, rewritten: HashSet::new(), tree_dims: BTreeSet::new() })
+    }
+
+    /// Loads the tree's encoder now, so the first rebuild after a write does
+    /// not (a load is read-bound and takes seconds). Run it off the hook worker.
+    pub fn warm(&mut self) {
+        if self.targets.iter().any(|t| t.tree.is_some()) {
+            encoder(&mut self.embed, &mut self.lexical, self.load, &self.settings.model, self.settings.embed_threads);
+        }
+    }
+
+    /// Whether an earlier rebuild found `t`'s tree settled over the files
+    /// fingerprinted `fp` (its mark matches). A store that does not open is
+    /// not settled: the rebuild path reports it.
+    fn tree_settled(&mut self, t: &Target, tr: &TreeSpec, fp: &str) -> bool {
+        if self.store.is_none() {
+            self.store = MemoryStore::open(&self.settings.store).ok();
+        }
+        let mark = settled_mark(fp, t, tr, &tree_key(&self.settings.model));
+        self.store.as_ref().and_then(|s| s.meta_get(&tree_meta_key(&t.spec.name)).ok().flatten()).is_some_and(|m| m == mark)
+    }
+
+    /// The vector dimensions the last tree rebuild was given (tests: one
+    /// tree, one space).
+    #[doc(hidden)]
+    pub fn tree_dims(&self) -> Vec<usize> {
+        self.tree_dims.iter().copied().collect()
+    }
+
+    /// Replaces the tree's encoder loader (tests: a model that fails to load).
+    #[doc(hidden)]
+    pub fn set_loader(&mut self, load: Loader) {
+        self.load = load;
+    }
+
+    /// The tree's encoder is loaded (tests).
+    #[doc(hidden)]
+    pub fn warmed(&self) -> bool {
+        self.embed.is_some()
+    }
+
+    /// The loaded encoder is the lexical fallback, not the model (tests).
+    #[doc(hidden)]
+    pub fn lexical(&self) -> bool {
+        self.lexical
+    }
+
+    /// Replaces the tree's encoder (tests: a counting embedder).
+    #[doc(hidden)]
+    pub fn set_embedder(&mut self, e: Box<tree::Embed<'static>>) {
+        self.embed = Some(e);
     }
 
     /// The target synced from a source.
@@ -813,19 +922,98 @@ impl Syncer {
             return Ok(None);
         }
         let mut fp = fp;
-        if let Some(tr) = &t.tree {
+        // A tree an earlier pass found settled over these files is not
+        // rebuilt: a fresh process's first check used to rebuild it, loading
+        // the encoder (seconds) on whichever thread asked, the server's main
+        // thread among them.
+        let settled = matches!((&t.tree, fp.as_deref()), (Some(tr), Some(f)) if self.tree_settled(&t, tr, f));
+        if let Some(tr) = t.tree.as_ref().filter(|_| !settled) {
             // The tree first, so the sync reads it as rebuilt; a rewritten
             // root changes the files, so the fingerprint is read again.
+            crate::hook_gate::phase("after/memtree");
             let (model, threads) = (self.settings.model.clone(), self.settings.embed_threads);
-            let slot = &mut self.embed;
-            let mut lazy = |texts: &[String]| slot.get_or_insert_with(|| tree::embedder(&model, threads))(texts);
-            match tree::rebuild(&t.path, &t.spec.index, tr, &mut lazy, true) {
+            if self.store.is_none() {
+                self.store = Some(MemoryStore::open(&self.settings.store)?);
+            }
+            let key = tree_key(&model);
+            // Vectors are cached by text: only a new or changed memory is embedded.
+            let mut cache = self.store.as_ref().and_then(|s| super::vectors::TreeVecs::load(s, &key).ok()).unwrap_or_default();
+            // The encoder not yet loaded: whether the model loads is known
+            // only at the first text the cache lacks, after the tree may have
+            // taken cached (model) vectors. That pass writes nothing; the
+            // second, with the encoder known, does.
+            let unknown = self.embed.is_none();
+            let (slot, lexical, load) = (&mut self.embed, &mut self.lexical, self.load);
+            let dims = std::sync::Mutex::new(BTreeSet::new());
+            let loaded = std::sync::atomic::AtomicBool::new(false);
+            let mut lazy = |texts: &[String]| {
+                // Lexical (the model did not load): the cache's model
+                // vectors are not served, so one tree never holds two spaces.
+                let got = if *lexical {
+                    None
+                } else {
+                    cache.embed(texts, &mut |miss: &[String]| encoder(slot, lexical, load, &model, threads)(miss)).map_err(|e| eprintln!("atlas: memory tree vector cache: {e}")).ok()
+                };
+                let v = match got {
+                    Some(v) if !*lexical => v,
+                    // The load failed in this call, or a cache error: every
+                    // text from the encoder.
+                    _ => encoder(slot, lexical, load, &model, threads)(texts),
+                };
+                if let Ok(mut d) = dims.lock() {
+                    d.extend(v.iter().map(Vec::len));
+                }
+                loaded.store(slot.is_some(), std::sync::atomic::Ordering::Relaxed);
+                v
+            };
+            let mut rebuilt = tree::rebuild(&t.path, &t.spec.index, tr, &mut lazy, !unknown);
+            // A first pass that never loaded the encoder took every vector from
+            // the cache (the model's own): with nothing to write it is final.
+            if unknown && matches!(&rebuilt, Ok((c, _)) if c.changed() || loaded.load(std::sync::atomic::Ordering::Relaxed)) {
+                if let Ok(mut d) = dims.lock() {
+                    d.clear();
+                }
+                rebuilt = tree::rebuild(&t.path, &t.spec.index, tr, &mut lazy, true);
+            }
+            // The settled mark hashes the hubs on disk, so it is taken right
+            // after the pass that found nothing to write, before the cache
+            // work. A process of another build that rewrites the hubs in the
+            // gap between that pass's compare and this hash would have its
+            // hubs marked: no lock spans the two processes, the gap is one
+            // directory read, and it is open only while two builds share a
+            // folder (a deploy). Any later edit to a hub changes the hash.
+            let mark = match (&rebuilt, fp.as_deref()) {
+                (Ok((c, _)), Some(f)) if !c.changed() => Some(settled_mark(f, &t, tr, &key)),
+                _ => None,
+            };
+            self.tree_dims = dims.into_inner().unwrap_or_default();
+            // Only a model's own vectors are stored under its key.
+            if let (false, Some(s)) = (self.lexical, self.store.as_ref()) {
+                if let Err(e) = cache.save(s, &key) {
+                    eprintln!("atlas: memory tree {}: vector cache: {e}", t.spec.name);
+                }
+                if rebuilt.is_ok() {
+                    let pruned = tree::live_text_shas(&t.path, &t.spec.index, tr).and_then(|live| cache.prune(s, &key, &live));
+                    if let Err(e) = pruned {
+                        eprintln!("atlas: memory tree {}: vector cache prune: {e}", t.spec.name);
+                    }
+                }
+            }
+            match rebuilt {
                 Ok((churn, _)) if churn.changed() => {
                     eprintln!("atlas: memory tree {}: {}", t.spec.name, churn.line());
                     self.rewritten.insert(source.to_string());
                     fp = None;
                 }
-                Ok(_) => {}
+                // Nothing to write: these files are settled (a lexical
+                // fallback's placement is not the model's, so not marked).
+                Ok(_) => {
+                    if let (false, Some(m), Some(s)) = (self.lexical, mark.as_deref(), self.store.as_ref()) {
+                        if let Err(e) = s.meta_set(&tree_meta_key(&t.spec.name), m) {
+                            eprintln!("atlas: memory tree {}: settled mark: {e}", t.spec.name);
+                        }
+                    }
+                }
                 Err(e) => eprintln!("atlas: memory tree {}: {e}", t.spec.name),
             }
         }
@@ -926,5 +1114,20 @@ mod tests {
         let b = vec![a[1].clone(), a[0].clone()];
         assert_eq!(fingerprint(&a), fingerprint(&b));
         assert_ne!(fingerprint(&a), fingerprint(&a[..1]));
+    }
+
+    /// tree_key_names_the_model_file: another model file is another key, so
+    /// its vectors are not reused; the key is in the pruned `tree1:` family.
+    #[test]
+    fn tree_key_names_the_model_file() {
+        let d = std::env::temp_dir().join(format!("atlas-tree-key-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a.atm"), d.join("b.atm"));
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"three").unwrap();
+        let (ka, kb) = (tree_key(&a), tree_key(&b));
+        assert!(ka.starts_with("tree1:3:") && kb.starts_with("tree1:5:"), "{ka} {kb}");
+        assert_eq!(tree_key(&a), ka, "the same file is the same key");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -6,7 +6,7 @@ gets, and the hook contract a client with command hooks can rely on.
 
 ## What works without hooks
 
-Without hooks atlas is project memory; the measured token savings need hooks (Claude Code today, Codex planned).
+Without hooks atlas is project memory; the measured token savings need hooks (Claude Code; in Codex, SessionStart and UserPromptSubmit are verified).
 The tools (`recall`, `search`, `grep`, `section`, `lookup`, `symbol`, `journal`, `handoff` and the rest) work in
 every client below, and what one session writes the next one recalls, whatever client wrote it.
 
@@ -17,6 +17,16 @@ that comes from the model calling atlas's lookups itself, less what the tool def
 hooked net, and that is an **estimate**, never measured outside Claude Code. It assumes the model calls atlas as
 often as Claude does; a model that calls it rarely saves close to nothing. See
 [[Token savings and method]] for how the hooked numbers are measured.
+
+**Profiles.** atlas picks what it serves a client at `initialize`, by its `clientInfo.name`: Claude Code and Codex
+get `full` (today's surface, hooks do the steering); Claude Desktop, Zed and any client atlas does not know get
+`pull`, where `hook` is left out of the tool list, `recall`, `remember` and `journal` are described to steer the
+model to memory, `journal` needs no lane (it files to `inbox:<client>`), and the project card comes with a
+conversation's first answer where atlas can tell conversations apart (a Codex session, a Claude Code process).
+Claude Desktop and Zed send no conversation key, so every answer ends with a one-line pointer to a no-argument
+`recall` instead. `recall` with no arguments answers the project card in every profile. Override with
+`atlas --profile full|pull`, `ATLAS_PROFILE` or `profiles.by_client`; see the "Server profiles" section of
+[[Configuration reference]].
 
 ## Codex
 
@@ -151,6 +161,102 @@ Not yet run against atlas: set up from Anthropic's documentation.
   alone. Recall works when it is called; nothing is injected.
 - **The Code tab is Claude Code.** Use the atlas plugin there, as in [[Install and setup]]; everything on the other
   pages applies.
+
+## Command hooks in GitHub Copilot, OpenCode, Codex and Gemini CLI
+
+Each client has its own hook format, so `atlas --hook --client NAME` (`claude` by default, `copilot`, `codex`,
+`gemini` or `opencode`) reads that client's events and answers in its format. The model does not matter; the
+client does. The files under `clients/` in the repository are ready to copy.
+
+**What was run, and what was not.** Codex's SessionStart and UserPromptSubmit are the only setup run against a
+client here (above). Everything else in this section came in from a contributor (public pull request #29) and has
+not been run against the client itself by us: the Copilot rows rest on payloads the contributor captured from
+Copilot CLI 1.0.114, which tests replay (`fixtures/clients/copilot`) but which never ran against Copilot here;
+the OpenCode plugin and its notes on OpenCode 2.4.1 are the contributor's, with no test of the plugin; Gemini CLI
+and the rest of Codex follow the clients' documentation. Each is marked below.
+
+| | Claude Code | GitHub Copilot | OpenCode | Codex | Gemini CLI | Cursor, Grok Build |
+|---|---|---|---|---|---|---|
+| MCP tools | yes | yes | yes | yes | yes | yes |
+| Digest of a long Bash result | yes | yes | yes | yes, as a block | yes, as a deny | no |
+| Recall on each prompt | yes | yes | yes | yes | yes | no |
+| Session card | yes | yes | yes | yes | yes | no |
+| Deny (the merge gate) | yes | yes | yes | yes | yes | no |
+| Agent caps, orchestrated mode | yes | no | no | no | no | no |
+| Compaction instructions | yes | no | yes | no | no | no |
+| Subagent lane recall | yes | at start, no brief | no | at start | no | no |
+| Status | yes | untested (payloads replayed) | untested | SessionStart and UserPromptSubmit verified; the rest untested | untested | MCP only |
+
+Cursor and Grok Build cannot replace a built-in tool's result from a hook, which is what the digest needs, so
+atlas offers them its MCP server only. A hook run with `--client <name>` is never offered Claude Code settings, and
+atlas leaves Claude Code's own status line and hooks alone in it. Codex's SessionStart and UserPromptSubmit
+run plain `atlas --hook` (the verified setup), so there the status-line repair and the drift line still run;
+`ATLAS_UNATTENDED` stops only the offers.
+
+### atlas on PATH
+
+The copied hook files run `atlas`, and the commands atlas asks a model to run (`atlas settings add-project`) need
+it too, so `atlas` must be on `PATH` in every shell, not as a shell alias. Link the binary itself, or the plugin's
+`bin/atlas` launcher (which follows links to find the binary beside it), from `~/.local/bin`:
+
+```sh
+ln -s <plugin>/bin/atlas-x86_64-unknown-linux-gnu ~/.local/bin/atlas
+```
+
+The name after `atlas-` is your machine's (`atlas-aarch64-apple-darwin`, for one). The link holds only while the
+plugin folder stays where it is, as one given to `claude --plugin-dir` does. A plugin installed with `/plugin`
+lives in a folder per version, so the link breaks at its next update: link it again then.
+
+### Where the files go
+
+They need an `atlas` that knows `--client` on `PATH`: Copilot refuses every tool call whose PreToolUse hook
+fails, and an older `atlas` fails on the unknown flag. An `atlas` that knows `--client` lets the event through
+whenever it fails itself, with the error on standard error.
+
+- **GitHub Copilot:** copy `clients/copilot/hooks.json` to `~/.copilot/hooks/atlas.json` (every repository), or
+  to `.github/hooks/atlas.json` in a trusted repository. VS Code, the GitHub Copilot app and Copilot CLI read
+  the same files. The MCP server: `copilot mcp add atlas -- atlas`, or in VS Code `.vscode/mcp.json`:
+  `{"servers": {"atlas": {"type": "stdio", "command": "atlas"}}}`.
+- **OpenCode:** copy the folder `clients/opencode/atlas` to `.opencode/plugins/atlas` in a project, or to
+  `~/.config/opencode/plugins/atlas`. The plugin runs `atlas`, or the binary `ATLAS_BIN` names. The MCP server:
+  `opencode.jsonc`: `{"mcp": {"servers": {"atlas": {"type": "local", "command": ["atlas"]}}}}`.
+- **Codex:** copy `clients/codex/hooks.json` to `~/.codex/hooks.json` or `.codex/hooks.json`, then trust it in
+  `/hooks` (see Trust above). Its SessionStart and UserPromptSubmit entries are the plain `atlas --hook` form
+  verified above; the other events use `--client codex` and are untested.
+- **Gemini CLI:** merge the `hooks` object of `clients/gemini/settings.json` into `~/.gemini/settings.json` or
+  `.gemini/settings.json`. The MCP server: `{"mcpServers": {"atlas": {"command": "atlas"}}}`. Untested.
+- **Cursor:** `.cursor/mcp.json`: `{"mcpServers": {"atlas": {"command": "atlas"}}}`. **Grok Build:**
+  `grok mcp add`. MCP only.
+
+### How each client differs
+
+- **GitHub Copilot** (untested) sends its PascalCase events in Claude Code's shape, tool names included. Two
+  events exist only in camelCase and name no event in their input, so the hooks file passes `--event`:
+  `userPromptTransformed` carries the prompt's recall (Copilot drops what a command hook answers to
+  UserPromptSubmit), and `subagentStart` carries a subagent's start. Copilot ignores a hook's rewrite of a
+  tool's input, so atlas sends none. A long output Copilot keeps in a file is digested from that file; atlas
+  reads only a file named `...-copilot-tool-output-....txt` directly in the temporary folder, not a link, and
+  not one over 32 MiB.
+- **OpenCode** (untested) runs plugins, not commands. The plugin adds the session card and each prompt's recall
+  to that prompt in every model call, but never to the prompt OpenCode stores and shows you. A long shell output
+  OpenCode cut short is digested from the file it keeps.
+- **Codex:** its hook JSON is Claude Code's; a digest goes back as a PostToolUse block whose reason replaces the
+  result. Only the two events above were run; the block is untested.
+- **Gemini CLI** (untested) has its own event and tool names (`BeforeTool`, `run_shell_command`), mapped to
+  Claude Code's.
+
+### What is lost outside Claude Code
+
+- **Compaction instructions:** only Claude Code and OpenCode let a hook add to the summary's instructions.
+  Elsewhere the checkpoint is still written before a compaction, but the summary does not carry its keys.
+- **The context cap:** atlas reads the context size from Claude Code's transcript. Other clients' transcripts
+  differ, so the cap and its warnings do not apply there.
+- **The skills** (`atlas`, `orchestrate`) are Claude Code skills. Other clients get the tools' own
+  descriptions only.
+- **Agent caps:** atlas frees an agent's slot when the agent stops, and Copilot's built-in general-purpose agent
+  sends no stop. Other clients' launches are not counted, and their sessions are not offered orchestrated mode.
+
+The design and what it rests on: `docs/design/clients.md`.
 
 ## The hook contract
 

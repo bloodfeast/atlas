@@ -172,6 +172,7 @@ fn bench(
                     root: root.to_path_buf(),
                     build_scripts: false,
                     scip: Default::default(),
+                    cpp: Default::default(),
                     exclude: Vec::new(),
                 }],
                 dir: Some(scratch.join("run")),
@@ -335,6 +336,7 @@ fn bench(
                 root: root.to_path_buf(),
                 build_scripts: false,
                 scip: Default::default(),
+                cpp: Default::default(),
                 exclude: Vec::new(),
             }],
             dir: Some(scratch.join("code")),
@@ -352,6 +354,7 @@ fn bench(
                 root: root.to_path_buf(),
                 build_scripts: false,
                 scip: Default::default(),
+                cpp: Default::default(),
                 exclude: Vec::new(),
             },
             &rust,
@@ -421,7 +424,7 @@ fn bench_lsp_truth(
     for (label, indexers) in [("scanner alone", Indexers::Off("bench".into())), ("LSP rows", Indexers::Chosen(list))] {
         let db = scratch.join(format!("{}.sqlite", label.replace(' ', "-")));
         let spec = atlas::config::CodeSpec {
-            roots: vec![atlas::config::CodeRootSpec { name: "bench".into(), root: root.to_path_buf(), build_scripts: false, scip: Default::default(), exclude: Vec::new() }],
+            roots: vec![atlas::config::CodeRootSpec { name: "bench".into(), root: root.to_path_buf(), build_scripts: false, scip: Default::default(), cpp: Default::default(), exclude: Vec::new() }],
             dir: Some(scratch.join("code")),
             ..Default::default()
         };

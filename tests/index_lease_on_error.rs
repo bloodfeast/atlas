@@ -17,6 +17,7 @@ fn setup(root: &Path, db: &Path) -> CodeSetup {
             root: root.to_path_buf(),
             build_scripts: false,
             scip: Default::default(),
+            cpp: Default::default(),
             exclude: Vec::new(),
         }],
         debounce_s: Some(0),

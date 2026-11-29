@@ -7,6 +7,7 @@
 //! `TIME pid=N v=VERSION EVENT ...`, the time in UTC:
 //!
 //! * `start mode=serve os=OS arch=ARCH`
+//! * `profile full|pull (from flag|env|by_client|default)`, at `initialize`
 //! * `panic thread=NAME at=src/FILE.rs:LINE|external|unknown msg="..."`
 //!   (or `payload omitted` in place of `msg=`)
 //! * `exit reason=eof|reexec|refused uptime=N.Ns responses=N`
@@ -67,6 +68,7 @@ error text, names or paths.";
 pub const THREADS: &[&str] = &[
     "main",
     "atlas-hooks",
+    "atlas-reindex",
     "atlas-hook-watch",
     "atlas-reader",
     "atlas-hook-log",
@@ -82,6 +84,8 @@ pub const THREADS: &[&str] = &[
     "atlas-endsession",
     "atlas-restart-point",
     "atlas-restart-warn",
+    "atlas-hook-socket",
+    "atlas-hook-conn",
 ];
 
 /// The longest panic literal written, in characters.
@@ -252,6 +256,12 @@ impl Log {
     pub fn start(&self) {
         sweep_temps(&self.path);
         append(&self.path, &format!("start mode=serve os={} arch={}", std::env::consts::OS, std::env::consts::ARCH));
+    }
+
+    /// Writes the profile line, `profile P (from S)`, when the profile is
+    /// chosen at `initialize`; both names are constants.
+    pub fn profile(&self, c: crate::profile::Choice) {
+        append(&self.path, &c.to_string());
     }
 
     /// Writes the exit line, with the uptime and the responses written.

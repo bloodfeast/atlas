@@ -238,6 +238,8 @@ struct Now {
     what: String,
     phase: &'static str,
     phase_at: Instant,
+    /// The thread that began it: another thread (the re-indexer) names no phase.
+    thread: std::thread::ThreadId,
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -245,14 +247,14 @@ static NOW: Mutex<Option<Now>> = Mutex::new(None);
 /// The worker starts on hook `id` (`what`: its event and tool).
 pub fn begin(id: &str, what: &str) {
     if let Ok(mut n) = NOW.lock() {
-        *n = Some(Now { id: id.to_string(), what: what.to_string(), phase: "start", phase_at: Instant::now() });
+        *n = Some(Now { id: id.to_string(), what: what.to_string(), phase: "start", phase_at: Instant::now(), thread: std::thread::current().id() });
     }
 }
 
 /// The worker's event enters phase `name` (the budget calls it).
 pub fn phase(name: &'static str) {
     if let Ok(mut n) = NOW.lock() {
-        if let Some(n) = n.as_mut() {
+        if let Some(n) = n.as_mut().filter(|n| n.thread == std::thread::current().id()) {
             n.phase = name;
             n.phase_at = Instant::now();
         }
@@ -286,6 +288,19 @@ mod tests {
 
     fn r(event: &str, sub: bool, total: f64, outcome: Outcome) -> GateRow {
         GateRow { time: "t".into(), event: event.into(), tool: "Read".into(), sub, queue_ms: total / 2.0, work_ms: total / 2.0, total_ms: total, outcome, phase: "cap=1".into() }
+    }
+
+    /// after_phase_is_named: a hook queued behind the worker's after-work is
+    /// told which step it is in, not a bare "queue"; a phase another thread
+    /// (the re-indexer) names is ignored.
+    #[test]
+    fn after_phase_is_named() {
+        begin("7:after", "after Write");
+        phase("after/memtree");
+        std::thread::spawn(|| phase("elsewhere")).join().unwrap();
+        let w = why("8", Instant::now());
+        end();
+        assert!(w.contains("behind after Write in phase after/memtree"), "{w}");
     }
 
     #[test]

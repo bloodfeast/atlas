@@ -185,9 +185,29 @@ pub fn reference(root: &Path) -> String {
         out.push_str(&format!("- `{k}`\n"));
     }
     out.push('\n');
+    out.push_str(QUESTIONS);
     out.push_str(&help_section());
     out
 }
+
+/// The rules for atlas's session-start questions and the user's
+/// configuration, kept here (read on demand) rather than in `SKILL.md`, which
+/// every skill load pays for.
+const QUESTIONS: &str = "## atlas's questions and the user's configuration\n\n\
+- **Ask a session-start question first.** A line from atlas at session start (a project or vault to add, a \
+setting offered, orchestrated mode, a C++ database to approve) is asked in one line at the start of the \
+first reply, then the task is done. Run the command the line names only on the user's answer.\n\
+- **The configuration is the user's.** Never edit `atlas.json` or a project file by hand to add a root, raise \
+a root's C++ trust, or work around a refusal or a \"scan only\" note. A project's repositories are its code \
+roots already. Say what is missing, and let the user decide.\n\
+- **C++ is approved by the user.** scip-clang runs (and clangd reads) the compilers `compile_commands.json` \
+names, so `atlas trust cpp ROOT` is the user's command: when atlas's line asks, tell them, with ROOT the code \
+root's name the line gives (not a folder); never run it. Without that line there is nothing to approve. The \
+database must be a regular file in the unit's folder (a symlink, or one only in a build folder, is not read). \
+Until it is approved, and again after it changes, C++ is only scanned: definitions without references.\n\
+- **A running server keeps its configuration.** After a change, the hooks read the new one at once; the MCP \
+server reads it, and picks its project, only when the client reconnects (`/mcp` in Claude Code, `/reload` in \
+OpenCode, whose background service keeps the server when the terminal closes).\n\n";
 
 fn read(p: &Path) -> R<String> {
     std::fs::read_to_string(p).map(|t| t.replace("\r\n", "\n")).map_err(|e| format!("{}: {e}", p.display()))

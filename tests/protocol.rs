@@ -17,7 +17,8 @@ fn run(specs: &[(String, PathBuf)], db: &Path, lines: &[Value]) -> Vec<Value> {
     for (n, p) in specs {
         cmd.arg("--vault").arg(format!("{n}={}", p.display()));
     }
-    cmd.arg("--db").arg(db).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The full profile: these round trips pin today's surface.
+    cmd.arg("--db").arg(db).arg("--profile").arg("full").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn atlas");
     {
         let mut stdin = child.stdin.take().unwrap();
@@ -269,7 +270,7 @@ fn no_network_code() {
         // The owned SQLite binding (src/db): the C declarations, the one
         // module that calls them, and the wrapper's `Send` and column reads.
         let sqlite = path.parent().is_some_and(|p| p.ends_with("db"));
-        let ffi = platform || sqlite || path.ends_with("scan.rs") || path.ends_with("gemm.rs");
+        let ffi = platform || sqlite || path.parent().is_some_and(|p| p.ends_with("hook_socket")) || path.ends_with("scan.rs") || path.ends_with("gemm.rs");
         // Only the server's code: not the test modules, not comments.
         let body = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or(&src);
         // A test module the other modules' tests reach (the fake gh).
@@ -287,6 +288,19 @@ fn no_network_code() {
             assert_eq!(code.matches("::bind(").count(), 1, "{}", path.display());
             assert!(code.contains("TcpListener::bind((Ipv4Addr::LOCALHOST, port))"), "{}", path.display());
             assert!(!code.contains("connect(") && !code.contains("UdpSocket") && !code.contains("ToSocketAddrs"), "{}", path.display());
+        }
+        // The hook socket (src/hook_socket.rs, with its unix.rs and windows.rs) is
+        // a Unix-domain socket or a named pipe in the user's own folder and
+        // namespace, never a network one: no `std::net` at all. Each transport
+        // owns its `unsafe` (the peer pid, the umask, the pipe calls).
+        let hook_socket = path.ends_with("hook_socket.rs");
+        let hook_transport = path.parent().is_some_and(|p| p.ends_with("hook_socket"));
+        if hook_socket {
+            assert_eq!(code.matches("std::net").count(), 0, "{}", path.display());
+            assert!(code.contains("mod unix;") && code.contains("mod windows;"), "{}", path.display());
+        }
+        if hook_transport && path.ends_with("unix.rs") {
+            assert!(code.contains("std::os::unix::net::{UnixListener, UnixStream}"), "{}", path.display());
         }
         for bad in ["std::net", "TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs", "Command::new", "unsafe "] {
             if (spawns && bad == "Command::new")
@@ -401,7 +415,8 @@ fn help_lists_every_mode_and_subcommand() {
         assert!(all.contains(f), "--help lacks {f}:\n{text}");
     }
     let subs = main_rs.split("const SUBCOMMANDS: &[&str] =").nth(1).unwrap().split_once('[').unwrap().1.split(']').next().unwrap();
-    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).collect();
+    // A list laid out one word per line ends with a comma.
+    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).filter(|w| !w.is_empty()).collect();
     assert!(subs.contains(&"ideas") && subs.len() > 5, "{subs:?}");
     for w in subs.iter().copied().chain(["digest", "crop", "doctor"]) {
         assert!(text.contains(&format!("  atlas {w} ")) || text.contains(&format!("  atlas {w}\n")), "--help lacks atlas {w}:\n{text}");
@@ -439,7 +454,8 @@ fn tree(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Option<Vec<u8>
 fn help_touches_nothing() {
     let main_rs = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
     let subs = main_rs.split("const SUBCOMMANDS: &[&str] =").nth(1).unwrap().split_once('[').unwrap().1.split(']').next().unwrap();
-    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).collect();
+    // A list laid out one word per line ends with a comma.
+    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).filter(|w| !w.is_empty()).collect();
     let t = std::env::temp_dir().join(format!("atlas-help-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&t);
     std::fs::create_dir_all(t.join(".claude")).unwrap();

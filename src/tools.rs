@@ -193,7 +193,7 @@ const TOOLS: &[ToolDef] = &[
         read_only: true,
         schema: || {
             obj(
-                json!({"prompt": s("The launch prompt."), "kind": e(&crate::taskjudge::KINDS), "subagent_type": s(""), "description": s("The launch's description.")}),
+                json!({"prompt": s("The launch prompt."), "kind": e(&crate::taskjudge::KINDS), "subagent_type": s(""), "isolation": s("The launch's isolation, e.g. worktree (a worktree agent is a builder)."), "description": s("The launch's description (accepted, not read: a description is never read as a kind).")}),
                 &["prompt"],
             )
         },
@@ -721,7 +721,22 @@ fn listed(t: &ToolDef, schema: Value) -> Value {
 /// each time a client loads the tools. A few tools with an `op` argument
 /// (see [`surface`]); the full tools behind them stay callable by name.
 pub fn tool_list() -> Vec<Value> {
-    surface::LISTED.iter().map(|t| listed(t, (t.schema)())).collect()
+    tool_list_for(crate::profile::Profile::Full)
+}
+
+/// The tool list a profile serves: full's is [`tool_list`]; pull's leaves
+/// out `hook`, steers with three descriptions and takes `journal` without a
+/// lane (see [`surface::pull_description`]).
+pub fn tool_list_for(profile: crate::profile::Profile) -> Vec<Value> {
+    let full = profile == crate::profile::Profile::Full;
+    surface::LISTED
+        .iter()
+        .filter(|t| !(profile.hides_hook() && t.name == "hook"))
+        .map(|t| match surface::pull_description(t.name).filter(|_| !full) {
+            None => listed(t, (t.schema)()),
+            Some(d) => listed(&ToolDef { description: d, ..*t }, surface::pull_schema(t)),
+        })
+        .collect()
 }
 
 /// Every full tool with its whole schema, every argument described: what
@@ -735,7 +750,8 @@ pub fn full_tool_list() -> Vec<Value> {
 impl Server {
     /// `judge_task`: the pick for a launch prompt from the configured cells.
     fn judge_task(&mut self, a: &Map) -> Result<Value> {
-        let s = self.memory.as_ref().map(|m| m.settings.orchestrate.judge.clone()).unwrap_or_default();
+        let s_orch = self.memory.as_ref().map(|m| m.settings.orchestrate.clone()).unwrap_or_default();
+        let s = s_orch.judge.clone();
         let path = s.cells.ok_or_else(|| Error::NotFound("the task judge has no cells file (orchestrate.judge.cells)".into()))?;
         let cells = crate::taskjudge::Cells::load(&path)?;
         let prompt = arg_str(a, "prompt")?;
@@ -745,13 +761,19 @@ impl Server {
                 .copied()
                 .find(|x| *x == k)
                 .ok_or_else(|| Error::InvalidArgument(format!("kind {k:?}; use {}", crate::taskjudge::KINDS.join(", "))))?,
-            None => crate::taskjudge::launch_kind(prompt, opt_str(a, "subagent_type")?.unwrap_or(""), opt_str(a, "description")?.unwrap_or("")),
+            // The hook's own kind function, so both report one pick.
+            None => crate::judge_enforce::kind_of(
+                &s_orch,
+                prompt,
+                opt_str(a, "subagent_type")?.unwrap_or(""),
+                opt_str(a, "isolation")?.unwrap_or(""),
+            ),
         };
         // A prompt that names a brief file is judged on that file: a missing
         // file is an error, not a fallback to the pointer (TASK-JUDGE 0268).
         // With neither the classifier nor the speculative rule on, nothing
         // reads the brief, so a read error is not an error (S5).
-        let brief = match crate::taskjudge::read_brief(prompt) {
+        let brief = match crate::taskjudge::read_brief_for(prompt, kind) {
             Err(_) if !s.classifier.enabled && s.speculative.is_none() => None,
             r => r.map_err(|e| Error::NotFound(format!("the task judge cannot read the named {e}")))?,
         };
@@ -1092,6 +1114,24 @@ pub struct Server {
     /// The caller of the call being answered (see [`Server::answer_call`]),
     /// None outside it or when the hooks did not announce the call.
     writer: Option<String>,
+    /// The profile served, and what chose it (see [`crate::profile`]).
+    /// Full for a server made with [`Server::new`] until
+    /// [`Server::set_profiles`].
+    profile: crate::profile::Choice,
+    /// Picks the profile at `initialize`; None keeps `profile` as it is.
+    selector: Option<crate::profile::Selector>,
+    /// Whether the client runs one process per conversation, so that the
+    /// process is the conversation key with no hook (rule 3). True for a
+    /// server made with [`Server::new`].
+    per_process: bool,
+    /// The conversation keys that have had the pull card.
+    carded: std::collections::HashSet<String>,
+    /// The conversation of the call being answered ([`Server::answer_with`]).
+    conversation: crate::profile::Conversation,
+    /// Whether `hook` is hidden, for the thread that reads hook calls ahead.
+    hook_hidden: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The server's own log, for the profile line.
+    serve_log: Option<crate::serve_log::Log>,
 }
 
 /// Semantic search state: the model and vectors, loaded on first use.
@@ -1138,7 +1178,87 @@ pub struct CodeState {
 impl Server {
     /// Wraps a store.
     pub fn new(store: Store) -> Server {
-        Server { store, client: "unknown".to_string(), reason: String::new(), discussion: String::new(), ledger: None, code: None, semantic: None, memory: None, dedup: dedup::Dedup::default(), hook_tool_use: false, symbol_coverage_shown: false, style_shown: Default::default(), writer: None }
+        Server { store, client: "unknown".to_string(), reason: String::new(), discussion: String::new(), ledger: None, code: None, semantic: None, memory: None, dedup: dedup::Dedup::default(), hook_tool_use: false, symbol_coverage_shown: false, style_shown: Default::default(), writer: None,
+            profile: crate::profile::Choice { profile: crate::profile::Profile::Full, from: crate::profile::Source::Default },
+            selector: None,
+            per_process: true,
+            carded: Default::default(),
+            conversation: crate::profile::Conversation::None,
+            hook_hidden: Default::default(),
+            serve_log: None,
+        }
+    }
+
+    /// Serves a client whose profile `selector` picks: until `initialize`
+    /// names the client, the flag's or env's profile, else pull, and no
+    /// conversation key without a hook.
+    pub fn set_profiles(&mut self, selector: crate::profile::Selector) {
+        self.set_choice(selector.at_start());
+        self.selector = Some(selector);
+        self.per_process = false;
+    }
+
+    /// Pins the profile and whether the process is the conversation (the
+    /// memory eval: full, compared per process, whatever its client name).
+    pub fn pin_profile(&mut self, profile: crate::profile::Profile, per_process: bool) {
+        self.selector = None;
+        self.set_choice(crate::profile::Choice { profile, from: crate::profile::Source::Flag });
+        self.per_process = per_process;
+    }
+
+    /// The server's own log: the profile `initialize` picks is written there.
+    pub fn set_serve_log(&mut self, log: crate::serve_log::Log) {
+        self.serve_log = Some(log);
+    }
+
+    fn set_choice(&mut self, c: crate::profile::Choice) {
+        self.profile = c;
+        self.hook_hidden.store(c.profile.hides_hook(), std::sync::atomic::Ordering::Release);
+        if let Some(l) = &self.serve_log {
+            l.profile(c);
+        }
+    }
+
+    /// `initialize` arrived, naming `client` (or no name): the client is
+    /// recorded, and with a selector set the profile is picked for it and
+    /// told on stderr and the serve log.
+    pub fn initialized(&mut self, client: Option<&str>) {
+        if let Some(name) = client {
+            self.set_client(name);
+        }
+        let Some(sel) = &self.selector else { return };
+        let choice = sel.for_client(client);
+        self.per_process = client.is_some_and(crate::profile::one_process_per_conversation);
+        eprintln!("atlas: {choice} for client {:?}", self.client);
+        self.set_choice(choice);
+    }
+
+    /// The profile served and what chose it.
+    pub fn profile(&self) -> crate::profile::Choice {
+        self.profile
+    }
+
+    /// The `tools/list` tools of the profile served.
+    pub fn tool_list(&self) -> Vec<Value> {
+        tool_list_for(self.profile.profile)
+    }
+
+    /// The `initialize` instructions of the profile served (see
+    /// [`crate::profile::instructions`]).
+    pub fn profile_instructions(&self) -> String {
+        crate::profile::instructions(self.profile.profile, self.instructions())
+    }
+
+    /// Whether `hook` is hidden now, for a thread that routes hook calls
+    /// before they reach [`Server::answer_with`].
+    pub fn hook_hidden(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.hook_hidden.clone()
+    }
+
+    /// The conversation key of the call being answered (rule 4's
+    /// [`crate::profile::Conversation::None`] outside one).
+    pub fn conversation(&self) -> &crate::profile::Conversation {
+        &self.conversation
     }
 
     fn actor(&self) -> Actor {
@@ -1245,17 +1365,39 @@ impl Server {
     ///
     /// As [`Server::call`].
     pub fn answer_call(&mut self, name: &str, args: &Value, use_id: Option<&str>) -> Result<Answer> {
+        self.answer_with(name, args, use_id, None)
+    }
+
+    /// [`Server::answer_call`] for a call whose `_meta` names a session
+    /// (`meta_session`, see [`crate::profile::meta_session`]): its
+    /// conversation key when no hook names one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::call`]; in a profile that hides `hook`, a model's call of
+    /// it (`use_id` set) is refused and runs nothing.
+    pub fn answer_with(&mut self, name: &str, args: &Value, use_id: Option<&str>, meta_session: Option<&str>) -> Result<Answer> {
+        let model_call = use_id.is_some_and(|u| !u.is_empty());
+        if name == "hook" && model_call && self.profile.profile.hides_hook() {
+            return Err(Error::InvalidArgument("hook is not a model tool".into()));
+        }
         // The hook names the agent behind the next call (see [`dedup`]).
         if name == "hook" {
             self.dedup.hook(args);
         }
-        let caller = if name == "hook" { None } else { self.dedup.caller(name, args, use_id) };
+        let conversation = if name == "hook" {
+            crate::profile::Conversation::None
+        } else {
+            crate::profile::Conversation::decide(self.dedup.caller(name, args, use_id), meta_session, self.per_process)
+        };
+        let caller = conversation.scope();
+        self.conversation = conversation;
         // A model's call of the `hook` tool is marked as one (see
         // [`crate::hooks::HookEvent::tool_use`]); not as an argument, which
         // the tool's schema refuses.
-        self.hook_tool_use = use_id.is_some_and(|u| !u.is_empty());
+        self.hook_tool_use = model_call;
         // `fresh` is taken by every tool: the whole answer, never a reference.
-        let (fresh, args) = match args.as_object().filter(|m| m.contains_key("fresh")) {
+        let (fresh, mut args) = match args.as_object().filter(|m| m.contains_key("fresh")) {
             Some(m) => {
                 let fresh = matches!(m.get("fresh"), Some(Value::Bool(true)));
                 let mut m = m.clone();
@@ -1264,6 +1406,12 @@ impl Server {
             }
             None => (false, args.clone()),
         };
+        // Pull's `journal` takes no lane: it files to the client's inbox.
+        if name == "journal" && self.profile.profile == crate::profile::Profile::Pull {
+            if let Some(m) = args.as_object_mut().filter(|m| m.get("lane").is_none_or(Value::is_null)) {
+                m.insert("lane".into(), Value::String(crate::profile::inbox_lane(&self.client)));
+            }
+        }
         // A listed tool's op runs its full tool, and the ledger counts it
         // under that name (its counterfactual is the full tool's).
         let Some((routed, routed_args)) = surface::route(name, &args)? else {
@@ -1291,6 +1439,7 @@ impl Server {
         // (`HookAnswer::to_json`).
         if name != "hook" {
             answer = outgoing(read_only, args, answer);
+            answer = self.with_card(name, args, answer);
         }
         // A hook answer is logged once, by the hook itself: its
         // `hook:<event>` row, with the keys it injected. A bare `hook` row
@@ -1303,6 +1452,38 @@ impl Server {
             l.record(crate::tokens::Record { tool: name.to_string(), returned, probe: probe_of(name, args) });
         }
         Ok(answer)
+    }
+
+    /// The pull card on a conversation's first call (HOOKLESS_DESIGN 2.2):
+    /// prepended once per conversation key, never to the no-arg `recall`
+    /// that is the card; with no key (rule 4), every answer instead ends with
+    /// [`crate::profile::POINTER`]. Full sends neither.
+    fn with_card(&mut self, routed: &str, args: &Value, answer: Answer) -> Answer {
+        if !self.profile.profile.sends_card() {
+            return answer;
+        }
+        let is_card = routed == "recall" && memory_tools::card_call(args);
+        // A JSON answer stays JSON: neither the card nor the pointer.
+        let Answer::Text(text) = answer else { return answer };
+        let Some(scope) = self.conversation.scope() else {
+            if is_card {
+                return Answer::Text(text);
+            }
+            let mut t = text;
+            if !t.is_empty() && !t.ends_with('\n') {
+                t.push('\n');
+            }
+            t.push_str(crate::profile::POINTER);
+            t.push('\n');
+            return Answer::Text(t);
+        };
+        if !self.carded.insert(scope) || is_card {
+            return Answer::Text(text);
+        }
+        match self.project_card() {
+            Ok(Some(card)) => Answer::Text(format!("{}\n{text}", crate::hidden::scrub(&card))),
+            _ => Answer::Text(text),
+        }
     }
 
     /// Serves the code index (`symbol`).

@@ -109,12 +109,16 @@ Where it reads from (before any mode or subcommand):
   --project NAME         the project of a configuration with projects (default: from the folder)
   --vault NAME=PATH      serve a vault without a configuration (repeatable)
   --db PATH              the index database
+  --profile NAME         what the server serves: full, pull or slim (default: ATLAS_PROFILE, else profiles.by_client, else pull)
 
 Modes:
   --setup                first-run setup: the model, the Claude Code settings offer, the project
   --rescan               re-index every vault and source, then exit
   --hook                 a Claude Code command hook: the event JSON on stdin, the answer on stdout
+  --client NAME          with --hook: the hook client, claude (default), copilot, codex, gemini or opencode
+  --event NAME           with --hook: the event, for a client whose input names none (Copilot's camelCase events)
   --statusline           the update badge for a Claude Code status line (reads the update state file only; prints nothing when no update is pending)
+  --server-check [--say] tell the user when this session's atlas server is not running, for a UserPromptSubmit hook that is still an mcp_tool hook (--hook says it too; no configuration read; --say prints the verdict)
   --recall-check [--phrase TEXT ...]   every identifier and phrase is found by lookup
   --token-report         the token ledger in about 15 lines: the measured ratio, credit, cost and net, the savings by source, the last 7 days
   --token-report --verbose   the full report: what atlas answered against what reading would cost, every block
@@ -164,6 +168,7 @@ Subcommands:
   atlas track check | smoke [--issue KEY] [--page ID] [--jql Q] [--cql Q] | issue KEY | jql Q [--fields LIST] | page ID | cql Q | snapshot ITEM | comment KEY | transition KEY --to S | edit KEY | page-update ID   project tracking: read Jira and Confluence directly with a token from the environment variable project_tracking.atlassian names; the four writes show their request and send only with --apply, behind writes.* in the config
   atlas ideas [list | show ID | file TEXT... | dismiss ID... | answer ID yes|no | convert ID ruling|queue | labels]   ideas caught from prompts, and the questions about them
   atlas worktrees [list | history PATH | backfill | gc [--apply]]   the worktree ownership ledger: open owners, one path's spans, an owner row for each worktree without one, and the cleanup of stale worktrees, their build output and atlas's Docker objects (a dry run without --apply)
+  atlas trust cpp ROOT   approves the code root ROOT's compile_commands.json as it is now, so scip-clang runs on it while code.roots[].cpp.trust is \"ask\" (refused when it names a compiler inside the repository)
 
 SHAPE is test, build, grep, listing, source, summary or generic. More: https://github.com/bloodfeast/atlas/wiki
 ";
@@ -586,7 +591,7 @@ fn hook_report(setup: &Setup, transcripts: Option<&std::path::Path>, since: &str
 /// The bare words recognised as `argv[1]`, or after leading
 /// [`LEADING_OPTIONS`].
 const SUBCOMMANDS: &[&str] =
-    &["run", "slice", "settings", "grammar", "ruling", "entry", "queue", "ideas", "rules", "backlog", "pr-events", "worktrees", "track", "goal"];
+    &["run", "slice", "settings", "grammar", "ruling", "entry", "queue", "ideas", "rules", "backlog", "pr-events", "worktrees", "track", "goal", "trust"];
 
 /// The usage of a subcommand asked for its help, `None` when it was not: only
 /// the first word after it counts, so `atlas run -- cargo --help` still runs and a
@@ -607,6 +612,7 @@ fn sub_help(word: &str, rest: &[String]) -> Option<&'static str> {
         "ruling" | "entry" => atlas::records::USAGE,
         "queue" => atlas::queue::USAGE,
         "worktrees" => atlas::worktree_ledger::USAGE,
+        "trust" => atlas::cpp_trust::USAGE,
         "ideas" => atlas::ideas::cli::USAGE,
         "rules" => atlas::memory::rules::USAGE,
         "backlog" => atlas::backlog::USAGE,
@@ -707,7 +713,12 @@ fn run() -> Result<ExitCode, String> {
     let mut db: Option<PathBuf> = None;
     let mut config: Option<PathBuf> = None;
     let mut project: Option<String> = None;
+    // The served profile (`--profile`, see atlas::profile).
+    let mut profile: Option<String> = None;
     let mut mode = Mode::Serve;
+    // `--hook --client NAME [--event NAME]`: a hook client other than Claude Code.
+    let mut hook_client = atlas::clients::Client::Claude;
+    let mut hook_event = String::new();
     let mut phrases = Vec::new();
     #[cfg(feature = "dev")]
     let mut bench_opts = bench::Opts::default();
@@ -724,6 +735,28 @@ fn run() -> Result<ExitCode, String> {
     #[cfg(feature = "dev")]
     if argv.first().is_some_and(|w| w == "taskjudge-time") {
         return taskjudge_time(&argv[1..]);
+    }
+    // The prompt hook that says when this session's server is gone: no
+    // configuration, no store, so it works whatever state those are in.
+    if argv.first().is_some_and(|w| w == "--server-check") {
+        return Ok(atlas::server_check::cli(&argv[1..]));
+    }
+    // A command hook goes to this session's server over its socket when one
+    // runs (`atlas::hook_socket`), before any configuration is read; else
+    // it runs here, on the input already read.
+    let mut hook_stdin: Option<String> = None;
+    if argv.len() == 1 && argv[0] == "--hook" {
+        if let Some(why) = atlas::server_check::hook_refusal(atlas::clients::Client::Claude) {
+            return Ok(refused(&why));
+        }
+        let mut input = String::new();
+        std::io::Read::read_to_string(&mut io::stdin(), &mut input).map_err(|e| e.to_string())?;
+        if let Some(out) = atlas::hook_socket::command_hook(&input) {
+            print!("{out}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            return Ok(ExitCode::SUCCESS);
+        }
+        hook_stdin = Some(input);
     }
     // File tools that need no configuration, run before one is looked for.
     if argv.first().is_some_and(|w| w == "doctor") {
@@ -872,8 +905,14 @@ fn run() -> Result<ExitCode, String> {
                 mode = Mode::MemoryImport(pairs);
             }
             "--hook" => mode = Mode::Hook,
+            "--client" => {
+                let n = args.next().ok_or("--client needs a name: claude, copilot, codex, gemini or opencode")?;
+                hook_client = atlas::clients::Client::parse(&n).ok_or_else(|| format!("--client {n:?}: expected claude, copilot, codex, gemini or opencode"))?;
+            }
+            "--event" => hook_event = args.next().ok_or("--event needs an event name")?,
             "--statusline" => mode = Mode::StatusLine,
             "--project" => project = Some(args.next().ok_or("--project needs a name")?),
+            "--profile" => profile = Some(args.next().ok_or("--profile needs a name: full, pull or slim")?),
             "--phrase" => phrases.push(args.next().ok_or("--phrase needs text")?),
             #[cfg(feature = "dev")]
             "--queries" => bench_opts.queries = Some(PathBuf::from(args.next().ok_or("--queries needs a file")?)),
@@ -924,8 +963,17 @@ fn run() -> Result<ExitCode, String> {
     // A command hook's event names the session's folder, which picks the
     // project; it is read before the configuration for that reason.
     let hook_input = if matches!(mode, Mode::Hook) {
-        let mut input = String::new();
-        std::io::Read::read_to_string(&mut io::stdin(), &mut input).map_err(|e| e.to_string())?;
+        let input = match hook_stdin {
+            Some(i) => i,
+            None => {
+                if let Some(why) = atlas::server_check::hook_refusal(hook_client) {
+                    return Ok(refused(&why));
+                }
+                let mut input = String::new();
+                std::io::Read::read_to_string(&mut io::stdin(), &mut input).map_err(|e| e.to_string())?;
+                input
+            }
+        };
         Some(atlas::json::parse(&input).map_err(|e| format!("hook input: {e}"))?)
     } else {
         None
@@ -1006,6 +1054,9 @@ fn run() -> Result<ExitCode, String> {
         (Some((raw, active)), Some(c)) => Some(atlas::calibrate::Plan::new(raw, c, active.as_ref(), &setup.db)),
         _ => None,
     };
+    if profile.is_some() && !matches!(mode, Mode::Serve) {
+        eprintln!("atlas: --profile only applies when serving; ignored here");
+    }
     match mode {
         Mode::Setup => setup_mode(config.as_deref(), &setup, &models, loaded.as_ref()),
         Mode::Settings(on, what) => settings_mode(config.as_deref(), on, &what),
@@ -1014,10 +1065,21 @@ fn run() -> Result<ExitCode, String> {
             // Beside the database, made absolute first so that a relative
             // `--db` puts it beside that database, not in the client's cwd.
             let db = std::path::absolute(&setup.db).unwrap_or_else(|_| setup.db.clone());
+            // An unknown profile name is refused before serving starts.
+            let env = std::env::var("ATLAS_PROFILE").ok();
+            let by_client = loaded.as_ref().and_then(|c| c.profiles.as_ref()).map(|p| p.by_client.clone()).unwrap_or_default();
+            let selector = atlas::profile::Selector::new(profile.as_deref(), env.as_deref(), &by_client)?;
+            if selector.slim_named() {
+                eprintln!("{}", atlas::profile::SLIM_NOTE);
+            }
             let log = atlas::serve_log::Log::new(atlas::serve_log::path_for(&db));
             log.start();
             log.install_panic_hook();
-            match serve_mode(&setup, loaded.as_ref(), &models, calib_plan) {
+            // The marker `atlas --hook` finds this server's socket by, and
+            // reads to tell the user when the server is gone. Logged, not
+            // printed.
+            let _ = std::io::Write::write_fmt(&mut io::stderr(), format_args!("atlas live marker: {}\n", atlas::server_check::mark()));
+            match serve_mode(&setup, loaded.as_ref(), &models, calib_plan, selector, &log) {
                 Ok((why, code)) => {
                     log.exit(why);
                     Ok(code)
@@ -1037,6 +1099,10 @@ fn run() -> Result<ExitCode, String> {
                 settings_mode(config.as_deref(), rest[0] == "on", "update")
             }
             "settings" => atlas::claude_settings::cli(rest, config.as_deref(), &setup.db, setup.memory.user_state.as_deref(), project.as_deref()),
+            "trust" => atlas::cpp_trust::cli(&rest, setup.code.as_ref()).map(|out| {
+                print!("{out}");
+                ExitCode::SUCCESS
+            }),
             "queue" if atlas::trackers::plan::wants(&rest) => {
                 // `queue plan --from-jql`: reads the tracker (#305).
                 let settings = atlas::trackers::Settings::from_config(loaded.as_ref().and_then(|c| c.trackers.as_ref()))?;
@@ -1118,17 +1184,25 @@ fn run() -> Result<ExitCode, String> {
         },
         Mode::Hook => {
             // A command hook: the event JSON on stdin, the answer on stdout.
-            let v = hook_input.unwrap_or(atlas::json::Value::Null);
+            let raw = hook_input.unwrap_or(atlas::json::Value::Null);
+            // Another client's event in Claude Code's shape, and every answer
+            // back in the client's (`atlas::clients`).
+            let v = hook_client.input(raw.clone(), &hook_event);
             let ev = atlas::hooks::HookEvent::from_value(&v);
+            let shaped = std::sync::Arc::new((raw, v));
+            let to_client = {
+                let shaped = shaped.clone();
+                move |out: String| hook_client.output(&shaped.0, &shaped.1, &out)
+            };
             // A store a newer atlas made is told to the user and the model (a
             // failing command hook shows only in verbose mode). The notice
             // belongs to this process, and each `--hook` run is its own: the
-            // shipped hooks route only SessionStart and SessionEnd (on a
-            // /clear) here, so a session is
-            // told once, but a legacy settings file that routes
-            // UserPromptSubmit or PostToolUse here tells it on every event.
+            // other events come here only when no running server's socket
+            // answers them (`atlas::hook_socket`), so a session is told once
+            // per SessionStart, but on every event while its server has no
+            // socket.
             let refuse = |e: atlas::Error| -> Result<ExitCode, String> {
-                print!("{}", atlas::hooks::RefusalNotice::default().answer(&e, &ev));
+                print!("{}", to_client(atlas::hooks::RefusalNotice::default().answer(&e, &ev)));
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 Ok(ExitCode::SUCCESS)
             };
@@ -1146,7 +1220,7 @@ fn run() -> Result<ExitCode, String> {
             atlas::hook_gate::phase("open");
             if atlas::hook_budget::enforced() {
                 let limit = atlas::hook_budget::for_event(setup.memory.hook_budget, &ev.event);
-                let (done, overrun) = (answered.clone(), ev.clone());
+                let (done, overrun, to_client) = (answered.clone(), ev.clone(), to_client.clone());
                 let due = atlas::hook_budget::process_start() + limit + std::time::Duration::from_millis(250);
                 let _ = std::thread::Builder::new().name("atlas-hook-watch".into()).spawn(move || {
                     std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
@@ -1155,7 +1229,7 @@ fn run() -> Result<ExitCode, String> {
                     let mut done = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if !*done {
                         let why = atlas::hook_gate::why("command", atlas::hook_budget::process_start());
-                        print!("{}", atlas::hooks::overrun_answer(&overrun, limit, &why));
+                        print!("{}", to_client(atlas::hooks::overrun_answer(&overrun, limit, &why)));
                         *done = true;
                     }
                     let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -1182,6 +1256,9 @@ fn run() -> Result<ExitCode, String> {
             };
             h.detect_offer_paths();
             h.set_command_hook();
+            if hook_client != atlas::clients::Client::Claude {
+                h.set_other_client();
+            }
             // An ignored value is named once a session, at SessionStart, not
             // on every hook event.
             let (unattended, note) = atlas::claude_settings::unattended_decision(|k| std::env::var(k).ok());
@@ -1197,6 +1274,12 @@ fn run() -> Result<ExitCode, String> {
                 h.set_offer_ctx(offer_ctx.clone());
             }
             h.set_roots(ref_roots(&setup));
+            if let Some(code) = &setup.code {
+                let ask: Vec<(String, std::path::PathBuf)> = code.roots.iter().filter(|r| r.cpp == atlas::config::CppTrust::Ask).map(|r| (r.name.clone(), r.root.clone())).collect();
+                if !ask.is_empty() {
+                    h.set_cpp_ask(code.dir.clone(), ask);
+                }
+            }
             if timings {
                 eprintln!("atlas hook timings --hook: setup={t_setup:.1} open={:.1}", atlas::hook_budget::ms_since(t_open));
             }
@@ -1227,7 +1310,7 @@ fn run() -> Result<ExitCode, String> {
                         std::thread::park();
                     }
                 }
-                print!("{}", a.to_json(&ev.event));
+                print!("{}", to_client(a.to_json(&ev.event)));
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 *done = true;
             }
@@ -1924,6 +2007,8 @@ fn serve_mode(
     loaded: Option<&Config>,
     models: &atlas::models::Models,
     calib_plan: Option<Result<atlas::calibrate::Plan, String>>,
+    profiles: atlas::profile::Selector,
+    log: &atlas::serve_log::Log,
 ) -> Result<(atlas::serve_log::Exit, ExitCode), ServeFail> {
     use atlas::serve_log::{Exit, Site};
     // Closed when serving ends, however it ends (dropped after `_live`): a
@@ -2004,6 +2089,8 @@ fn serve_mode(
         .chain(store.sources().iter().map(|s| (s.name.clone(), s.root.clone())))
         .collect();
     let mut server = Server::new(store);
+    server.set_profiles(profiles);
+    server.set_serve_log(log.clone());
     // Nothing is loaded until the first semantic or hybrid search.
     server.set_semantic(atlas::tools::SemState::new(setup.semantic_model.clone(), setup.db.clone(), setup.embed_threads));
     if let Some(code) = &setup.code {
@@ -2175,7 +2262,8 @@ fn main() -> ExitCode {
             }
             _ => {}
         }
-        if std::env::args().nth(1).as_deref() == Some("--stdio") {
+        // `--stdio`, or clangd's first argument (a C++ unit's server).
+        if std::env::args().nth(1).is_some_and(|a| a == "--stdio" || a.starts_with("--compile-commands-dir")) {
             atlas::lsp::fake::serve(std::io::stdin(), std::io::stdout(), &atlas::lsp::fake::Script::parse(&script));
             return ExitCode::SUCCESS;
         }
@@ -2184,14 +2272,52 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             eprintln!("atlas: {e}");
-            ExitCode::FAILURE
+            if other_client_hook(std::env::args().skip(1)) {
+                // Copilot denies a tool call whose PreToolUse hook exits
+                // non-zero: atlas's own failure must not stop the session's
+                // tools, so the event passes through.
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
+}
+
+/// What a dropped hook says: on stderr, and as a `systemMessage` on stdout
+/// with exit 0, which Claude Code shows the user (stderr of a failing hook is
+/// shown only in verbose mode, so a false positive would kill every hook
+/// unseen).
+fn refused(why: &str) -> ExitCode {
+    eprintln!("{why}");
+    print!("{}", atlas::server_check::refusal_output(why));
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    ExitCode::SUCCESS
+}
+
+/// Whether `args` run a command hook for a client other than Claude Code
+/// (`--hook --client NAME`), whose failure passes the event through.
+fn other_client_hook(args: impl Iterator<Item = String>) -> bool {
+    let args: Vec<String> = args.collect();
+    let client = args.iter().position(|a| a == "--client").and_then(|i| args.get(i + 1));
+    args.iter().any(|a| a == "--hook") && client.is_some_and(|c| c != "claude")
 }
 
 #[cfg(test)]
 mod tests {
     use super::split_subcommand;
+
+    #[test]
+    fn another_client_s_hook_fails_open() {
+        let a = |v: &[&str]| super::other_client_hook(v.iter().map(|s| s.to_string()));
+        assert!(a(&["--hook", "--client", "copilot"]));
+        assert!(a(&["--hook", "--client", "opencode", "--event", "x"]));
+        // Claude Code's hooks keep their exit code, and so does everything else.
+        assert!(!a(&["--hook"]));
+        assert!(!a(&["--hook", "--client", "claude"]));
+        assert!(!a(&["--rescan", "--client", "copilot"]));
+        assert!(!a(&["--hook", "--client"]));
+    }
 
     fn split(args: &[&str]) -> (Vec<String>, Option<(String, Vec<String>)>) {
         let mut v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
