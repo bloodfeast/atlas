@@ -85,7 +85,55 @@ impl Profile {
     pub fn sends_card(self) -> bool {
         self == Profile::Pull
     }
+
+    /// Whether answers may end with the related-records footer
+    /// ([`FooterMode`]); full never does, its hooks do that work.
+    pub fn may_footer(self) -> bool {
+        self == Profile::Pull
+    }
 }
+
+/// `pull.footer`: whether a pull answer ends with related records
+/// (HOOKLESS_DESIGN 2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FooterMode {
+    /// On until a hook event is seen, then off for good.
+    Auto,
+    /// Always, hooks or not.
+    On,
+    /// Never (the default: the pull-arm memory eval showed no payback,
+    /// so a client with no config pays no footer tokens).
+    #[default]
+    Off,
+}
+
+impl FooterMode {
+    /// A mode by name.
+    ///
+    /// # Errors
+    ///
+    /// An unknown name, naming the allowed set.
+    pub fn parse(name: &str) -> Result<FooterMode, String> {
+        match name {
+            "auto" => Ok(FooterMode::Auto),
+            "on" => Ok(FooterMode::On),
+            "off" => Ok(FooterMode::Off),
+            o => Err(format!("unknown footer mode {o:?}; use one of auto, on, off")),
+        }
+    }
+}
+
+/// The footer's budget for one answer, in tokens (the shipped
+/// `recall.budget_tokens`).
+pub const FOOTER_ANSWER_TOKENS: usize = 150;
+
+/// The footer's default budget for one conversation, in tokens
+/// (`pull.footer_session_tokens`).
+pub const FOOTER_SESSION_TOKENS: usize = 1_500;
+
+/// The line that ends the footer's life in a process: told once, on the
+/// first answer after a hook event is seen.
+pub const FOOTER_OFF: &str = "atlas: hooks are running, so the related-records footer is off (pull.footer = on keeps it)";
 
 /// Where a profile choice came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

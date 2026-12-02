@@ -302,3 +302,88 @@ fn a_read_only_setup_refuses_before_any_request() {
     );
     assert!(seen.lock().unwrap().is_empty());
 }
+
+/// `atlas track create` and a comment with markup, through the binary to a
+/// local socket: the payloads the prototype proved on a Cloud site (a
+/// mention, a strong mark and a list kept on read-back; a create with a
+/// parent, labels, the assignee and the sprint as an int).
+#[test]
+fn create_and_a_rich_comment_end_to_end_and_the_issue_reads() {
+    let (port, seen) = mock(Box::new(|r: &Seen| match (r.method(), r.path()) {
+        ("POST", "/rest/api/3/issue") => (201, fixture("writes/jira-issue-created.json")),
+        ("GET", "/rest/api/3/myself") => (200, fixture("jira-myself.json")),
+        ("GET", "/rest/api/3/field") => (200, fixture("writes/jira-fields.json")),
+        ("GET", p) if p.starts_with("/rest/api/3/issue/PROJ-12/comment?startAt=0") => (200, fixture("jira-comments-1.json")),
+        ("GET", p) if p.starts_with("/rest/api/3/issue/PROJ-12/comment?startAt=2") => (200, fixture("jira-comments-2.json")),
+        ("GET", "/rest/api/3/issue/PROJ-12?fields=attachment") => {
+            (200, r#"{"fields":{"attachment":[{"id":"10001","filename":"mockup.png","mimeType":"image/png","size":4}]}}"#.into())
+        }
+        ("GET", "/rest/api/3/attachment/content/10001") => (200, "PNG!".into()),
+        _ => site(r),
+    }));
+    let writes = r#", "jira_write_token_env": "ATL_TEST_WTOKEN", "writes": {"jira": {"PROJ": ["comment", "create"]}}"#;
+    let r = setup("trkw-create", port, writes);
+    let mut outputs: Vec<(String, String)> = Vec::new();
+    let mut run = |name: &str, args: &[&str]| {
+        let res = atlas(&r, args);
+        outputs.push((format!("{name} stdout"), res.1.clone()));
+        outputs.push((format!("{name} stderr"), res.2.clone()));
+        res
+    };
+    let create = [
+        "track",
+        "create",
+        "PROJ",
+        "--summary",
+        "atlas track create smoke test",
+        "--parent",
+        "PROJ-681",
+        "--labels",
+        "a,b",
+        "--sprint",
+        "4242",
+        "--assignee",
+        "me",
+        "--body",
+        "Why: **now**",
+    ];
+    let dry = run("dry-create", &create);
+    assert!(
+        dry.0 && dry.1.starts_with(&format!("POST http://127.0.0.1:{port}/rest/api/3/issue\n")) && dry.1.contains("send: add --apply"),
+        "{} {}",
+        dry.1,
+        dry.2
+    );
+    assert!(seen.lock().unwrap().iter().all(|s| s.method() == "GET"), "a dry-run sent a write");
+    let mut applied = create.to_vec();
+    applied.push("--apply");
+    let c = run("create", &applied);
+    assert!(c.0 && c.1.trim() == "PROJ-99 created: Task in PROJ journal:PROJECT-TRACKING:0001", "{} {}", c.1, c.2);
+    let body = "cc @[000000000000000000000001|Bob Sample] **done**\n- one\n- two";
+    let m = run("comment", &["track", "comment", "PROJ-12", "--body", body, "--apply"]);
+    assert!(m.0 && m.1.trim() == "PROJ-12 comment 10234 added journal:PROJECT-TRACKING:0002", "{} {}", m.1, m.2);
+    let sent: Vec<String> = seen.lock().unwrap().iter().filter(|s| s.method() == "POST").map(|s| s.body.clone()).collect();
+    assert_eq!(
+        sent[0],
+        r#"{"fields":{"project":{"key":"PROJ"},"summary":"atlas track create smoke test","issuetype":{"name":"Task"},"description":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Why: "},{"type":"text","text":"now","marks":[{"type":"strong"}]}]}]},"parent":{"key":"PROJ-681"},"labels":["a","b"],"assignee":{"accountId":"000000000000000000000001"},"customfield_10020":4242}}"#
+    );
+    assert_eq!(
+        sent[1],
+        r#"{"body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"cc "},{"type":"mention","attrs":{"id":"000000000000000000000001","text":"@Bob Sample"}},{"type":"text","text":" "},{"type":"text","text":"done","marks":[{"type":"strong"}]}]},{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"one"}]}]},{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"two"}]}]}]}]}}"#
+    );
+    // The reads: every comment as text, and an attachment saved.
+    let cs = run("comments", &["track", "comments", "PROJ-12"]);
+    assert!(
+        cs.0 && cs.1.starts_with("--- 900001 Ada Example 2026-11-30T09:12\ncc @Bob Sample done\n\n- one\n- two\n")
+            && cs.1.contains("--- 900003"),
+        "{} {}",
+        cs.1,
+        cs.2
+    );
+    let out = r.t.path().join("att");
+    let att = run("attachments", &["track", "attachments", "PROJ-12", "--out", &out.display().to_string()]);
+    assert!(att.0 && att.1.starts_with("10001\tmockup.png\timage/png\t4\t-> "), "{} {}", att.1, att.2);
+    assert_eq!(std::fs::read(out.join("mockup.png")).unwrap(), b"PNG!");
+    let hits = scan(&r, &outputs);
+    assert!(hits.is_empty(), "a secret leaked: {hits:#?}");
+}

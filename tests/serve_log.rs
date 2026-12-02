@@ -1104,20 +1104,35 @@ fn random_free_text_never_reaches_the_exit_line() {
         Log::new(control.clone()).exit(e);
     }
     let vocab = vocabulary(&std::fs::read_to_string(&control).unwrap());
+    // #417: a line costs about 5 ms to append on Windows (the write and the
+    // close, not the stats), so 90k appends took over 10 minutes. All 10k
+    // texts go through the text each exit writes (`exit_event`, which
+    // `exit` appends as it is); the first 20 texts also go through a real
+    // file, so the append path and the grammar are checked on random text.
+    let log = Log::new(t.path().join("unused.log"));
     for batch in 0..100 {
-        let p = t.path().join(format!("batch{batch}.log"));
-        let log = Log::new(p.clone());
         let texts: Vec<String> = (0..100).map(|_| random_text(&mut r)).collect();
-        for text in &texts {
-            for e in hostile_exits(text) {
-                log.exit(e);
-            }
-        }
-        let mut fw = words(&std::fs::read_to_string(&p).unwrap());
+        let events: Vec<String> = texts.iter().flat_map(|text| hostile_exits(text)).map(|e| log.exit_event(e)).collect();
+        let mut fw = words(&events.join("\n"));
         fw.sort();
         fw.dedup();
         for text in &texts {
             assert_no_tokens(&fw, &vocab, text);
+        }
+        if batch == 0 {
+            let p = t.path().join("batch0.log");
+            let real = Log::new(p.clone());
+            for text in &texts[..20] {
+                for e in hostile_exits(text) {
+                    real.exit(e);
+                }
+            }
+            let mut fw = words(&std::fs::read_to_string(&p).unwrap());
+            fw.sort();
+            fw.dedup();
+            for text in &texts[..20] {
+                assert_no_tokens(&fw, &vocab, text);
+            }
         }
     }
     assert_grammar_all(t.path());
@@ -1194,10 +1209,37 @@ fn panics_are_logged_without_their_payload_and_chain_to_the_previous_hook() {
     }
     // 10k random texts, in batches: each batch's tokens are looked for in
     // both files before a later rotation can drop its lines.
+    //
+    // #417: a panic line costs about 5 ms to append on Windows, so 30k real
+    // panics took over 10 minutes. The 10k texts go through the event the
+    // hook appends (`panic_event`, the hook's own formatter) from threads
+    // named as before; the first 30 texts also panic for real, through the
+    // hook and the files above.
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    for _ in 0..10 {
+    for batch in 0..10 {
         let texts: Vec<String> = (0..1000).map(|_| random_text(&mut rng)).collect();
+        let mut events = Vec::new();
         for text in &texts {
+            let (leaked, named) = (String::leak(text.clone()) as &'static str, text.chars().filter(|c| *c != '\0').take(200).collect::<String>());
+            for (name, literal) in [("atlas-hooks", None), ("atlas-reader", Some(leaked)), (named.as_str(), None)] {
+                let h = std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || serve_log::panic_event(Some(std::panic::Location::caller()), literal))
+                    .unwrap();
+                events.push(h.join().unwrap());
+            }
+        }
+        assert!(events.iter().all(|l| l.ends_with(" at=external payload omitted")), "{:?}", events.iter().find(|l| !l.ends_with(" at=external payload omitted")));
+        let mut fw = words(&events.join("\n"));
+        fw.sort();
+        fw.dedup();
+        for text in &texts {
+            assert_no_tokens(&fw, &vocab, text);
+        }
+        if batch > 0 {
+            continue;
+        }
+        for text in &texts[..30] {
             three(text);
         }
         let all = read();

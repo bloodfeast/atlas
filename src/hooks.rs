@@ -89,6 +89,9 @@ pub fn overrun_denies(ev: &HookEvent) -> bool {
     ev.event == "PreToolUse" && (matches!(ev.tool_name.as_str(), "Agent" | "Task" | "SendMessage") || shell_merge(ev))
 }
 
+/// Lane names and the store stamp ([`MemoryStore::stamp`]) they were read at.
+type StampedNames = ((i64, u64), Vec<String>);
+
 fn shell_merge(ev: &HookEvent) -> bool {
     matches!(ev.tool_name.as_str(), "Bash" | "PowerShell") && ev.tool_input.get("command").and_then(Value::as_str).is_some_and(|c| !crate::reviews::merges(c).is_empty())
 }
@@ -910,6 +913,10 @@ pub fn passes_cap(name: &str) -> bool {
 pub const POINTER_HEAD: &str = "atlas recall (related records; read one with recall key=KEY):
 ";
 
+/// The first line of a pull answer's related-records footer.
+pub const FOOTER_HEAD: &str = "related (read one with recall key=KEY):
+";
+
 /// The longest title a pointer carries, in characters.
 const POINTER_TITLE: usize = 90;
 
@@ -1069,6 +1076,10 @@ pub struct Hooks {
     unattended: bool,
     /// The store's record count, at the stamp it was read.
     records: Option<((i64, u64), i64)>,
+    /// The store's lane names ([`Hooks::lane_names`]), at the stamp they
+    /// were read: a SubagentStart reads them twice, and each read is the
+    /// whole lane status query (#349).
+    lane_names: std::sync::Mutex<Option<StampedNames>>,
     /// Files an Edit or Write changed, re-indexed by [Hooks::after].
     edited: Vec<String>,
     /// Per subagent: its compactions and the cards given for them (#295).
@@ -1263,6 +1274,7 @@ impl Hooks {
             // own `CLAUDE_CONFIG_DIR`.
             offer: None,
             records: None,
+            lane_names: std::sync::Mutex::new(None),
             edited: Vec::new(),
             agent_compact: HashMap::new(),
             transcripts: Vec::new(),
@@ -2730,11 +2742,37 @@ impl Hooks {
     }
 
     fn recall(&mut self, scope: &str, text: &str) -> Result<(String, Vec<Injected>)> {
+        self.recall_with(scope, text, None)
+    }
+
+    /// The related-records footer of a pull answer (HOOKLESS_DESIGN 2.3):
+    /// [`Hooks::recall`]'s pointer lines for `query` (the call's own text
+    /// arguments, never its answer), scoped by the conversation key `scope`
+    /// so a record shown once is not shown again in it, at most
+    /// `answer_tokens` for this answer and `session_tokens` for the whole
+    /// conversation (0 sends nothing). Empty when nothing passes the gate.
+    /// Pointers only: no lane view, no project line, no log row.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Db`] if the store cannot be read.
+    pub fn footer(&mut self, scope: &str, query: &str, answer_tokens: usize, session_tokens: usize) -> Result<String> {
+        if session_tokens == 0 || answer_tokens == 0 {
+            return Ok(String::new());
+        }
+        // Never a hook's `session/agent`, which `recall` reads as a human's.
+        let scope = format!("footer:{scope}");
+        Ok(self.recall_with(&scope, query, Some((answer_tokens, session_tokens)))?.0)
+    }
+
+    /// [`Hooks::recall`], or with `footer` set (answer tokens, session
+    /// tokens) the pointer-only form [`Hooks::footer`] makes.
+    fn recall_with(&mut self, scope: &str, text: &str, footer: Option<(usize, usize)>) -> Result<(String, Vec<Injected>)> {
         let r = self.settings.recall.clone();
         let mut out = String::new();
         let mut keys = Vec::new();
         // The scope is the session for a human prompt, else a subagent.
-        let human = scope == self.session;
+        let human = footer.is_none() && scope == self.session;
         // What was pointed to in the scope, by this process or another (a
         // server restart, a command hook's process per event, the other
         // transport), read again at every prompt: each key is pointed to
@@ -2743,7 +2781,8 @@ impl Hooks {
         // written, so the larger of the two counts is the spend (one indexed
         // read, no write). A scope whose start was undone keeps what this
         // process counts.
-        if !self.undone.contains(scope) {
+        // (The footer's scope is this process's own: no row holds it.)
+        if footer.is_none() && !self.undone.contains(scope) {
             let (session, agent) = if human { (scope, "") } else { (self.session.as_str(), scope) };
             let (logged, bytes) = crate::hook_hits::injected(&self.settings.index_db, session, agent);
             self.injected.entry(scope.to_string()).or_default().extend(logged);
@@ -2751,7 +2790,7 @@ impl Hooks {
             *spent = (*spent).max(bytes);
         }
         // The session budget: past it, nothing more is injected.
-        let left = match r.session_budget_tokens {
+        let left = match footer.map_or(r.session_budget_tokens, |f| f.1) {
             0 => usize::MAX,
             cap => self.settings.bytes_for(cap).saturating_sub(self.spent.get(scope).copied().unwrap_or(0)),
         };
@@ -2762,7 +2801,7 @@ impl Hooks {
         // refs and bare keys, as the Binding compiler reads them) are covered
         // (#275): the brief already carries them, so neither the lane view
         // nor a pointer sends them again, and their room goes to the next.
-        let covered = if human { HashSet::new() } else { crate::binding::named_keys(&self.store, text)? };
+        let covered = if human || footer.is_some() { HashSet::new() } else { crate::binding::named_keys(&self.store, text)? };
         // A subagent whose own lane's view (or its parent lane's, for a
         // sub-lane) is injected gets no pointers: its brief and lane
         // already say what it needs.
@@ -2770,8 +2809,12 @@ impl Hooks {
         let mut own_dump = false;
         // A lane the text names gets its journal first.
         let declared = crate::lanes::declared(text).lane;
-        let named: Vec<String> =
-            self.store.lanes()?.into_iter().map(|l| l.lane).filter(|l| !l.starts_with("session:") && names_lane(text, declared.as_deref(), l)).collect();
+        // The footer is pointers only: no lane view, no project line.
+        let named: Vec<String> = if footer.is_some() {
+            Vec::new()
+        } else {
+            self.lane_names()?.into_iter().filter(|l| names_lane(text, declared.as_deref(), l)).collect()
+        };
         // A main-session prompt under `main_lane_bytes` gets one lane view,
         // its `Lane:` lane's (else the first it names), under that cap, and
         // a head line for each other lane it names (Q2).
@@ -2820,7 +2863,7 @@ impl Hooks {
         // where it is already (E4, journal:ATLAS-EFFICIENCY:0006: E3 found
         // the line informed almost no agent that had either).
         self.budget.mark("recall.graph");
-        if let Some(g) = self.settings.graph.clone() {
+        if let Some(g) = self.settings.graph.clone().filter(|_| footer.is_none()) {
             for r in g.named_in(text) {
                 // Sent once per scope: a line already sent is not placed again.
                 let k = format!("repo:{}", r.name);
@@ -2863,7 +2906,8 @@ impl Hooks {
         };
         gate.fts_floor *= crate::memory::settings::floor_scale(records);
         // Pointers, not bodies: the body is one `recall key=` away.
-        let budget = self.settings.bytes_for(r.budget_tokens).min(left);
+        let budget = self.settings.bytes_for(footer.map_or(r.budget_tokens, |f| f.0)).min(left);
+        let head = if footer.is_some() { FOOTER_HEAD } else { POINTER_HEAD };
         let mut lines = String::new();
         let mut chosen = Vec::new();
         let mut more = 0usize;
@@ -2958,7 +3002,7 @@ impl Hooks {
             };
             // Measured as it goes out (the scrub can lengthen a line).
             let one = crate::hidden::scrub(&one).into_owned();
-            if POINTER_HEAD.len() + lines.len() + one.len() + 32 > budget {
+            if head.len() + lines.len() + one.len() + 32 > budget {
                 more += 1;
                 if how != Sel::Collapsed {
                     sent.pop();
@@ -2970,11 +3014,11 @@ impl Hooks {
         }
         if !chosen.is_empty() {
             let more_line = if more > 0 { format!("+{more} more: recall {{query}}\n") } else { String::new() };
-            out.push_str(POINTER_HEAD);
+            out.push_str(head);
             out.push_str(&lines);
             out.push_str(&more_line);
             // The first pointer's row carries the header and the more line.
-            chosen[0].frame = POINTER_HEAD.len() + more_line.len();
+            chosen[0].frame = head.len() + more_line.len();
             let seen = self.injected.entry(scope.to_string()).or_default();
             for k in chosen {
                 seen.insert(k.key.clone());
@@ -3021,7 +3065,23 @@ impl Hooks {
     }
 
     fn known_lanes(&self) -> Vec<String> {
-        self.store.lanes().map(|ls| ls.into_iter().map(|l| l.lane).filter(|l| !l.starts_with("session:")).collect()).unwrap_or_default()
+        self.lane_names().unwrap_or_default()
+    }
+
+    /// The store's lanes but `session:` ones, in [`crate::memory::MemoryStore::lanes`]'s
+    /// order, read again only when the store changed since the last read
+    /// (its stamp: another connection's commit or this one's own write).
+    fn lane_names(&self) -> Result<Vec<String>> {
+        let stamp = self.store.stamp()?;
+        let mut cache = self.lane_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((s, names)) = cache.as_ref() {
+            if *s == stamp {
+                return Ok(names.clone());
+            }
+        }
+        let names: Vec<String> = self.store.lanes()?.into_iter().map(|l| l.lane).filter(|l| !l.starts_with("session:")).collect();
+        *cache = Some((stamp, names.clone()));
+        Ok(names)
     }
 
     /// The line telling agent `agent_id` the sub-lane its launch (`launch`,
@@ -3741,7 +3801,8 @@ impl Hooks {
             ),
             _ => Err("not read".into()),
         };
-        let ctx = crate::judge_enforce::Ctx { since: counter.since, every: j.explore_every(), last, speculative: spec };
+        let by_score = j.explore_every_by_score.iter().map(|(s, c)| (*s, (*c, counter.scores.get(s).copied().unwrap_or_default()))).collect();
+        let ctx = crate::judge_enforce::Ctx { since: counter.since, every: j.explore_every(), by_score, last, speculative: spec };
         crate::judge_enforce::decide(scored, &s.map, &ask, f("model"), f("effort"), &ctx).map(|a| Some((kind, a)))
     }
 
@@ -4911,3 +4972,7 @@ mod tests {
 #[cfg(test)]
 #[path = "hooks_gc_phase_tests.rs"]
 mod gc_phase_tests;
+
+#[cfg(test)]
+#[path = "hooks_lane_cache_tests.rs"]
+mod lane_cache_tests;

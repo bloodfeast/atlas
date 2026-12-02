@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::http::{Curl, Method, Request, Transport};
+use super::http::{Curl, Method, Request, Response, Transport};
 use super::{digest, AuthRef, Credential, Ctx, HostClass, Missing, Settings};
 use crate::json::{self, Value};
 
@@ -48,6 +48,8 @@ pub const ENDPOINTS: &[Endpoint] = &[
     get("myself", Product::Jira, "/rest/api/3/myself", "/rest/api/2/myself"),
     get("mypermissions", Product::Jira, "/rest/api/3/mypermissions", "/rest/api/2/mypermissions"),
     get("issue", Product::Jira, "/rest/api/3/issue/{key}", "/rest/api/2/issue/{key}"),
+    get("comments", Product::Jira, "/rest/api/3/issue/{key}/comment", "/rest/api/2/issue/{key}/comment"),
+    get("attachment_content", Product::Jira, "/rest/api/3/attachment/content/{id}", "/secure/attachment/{id}/{name}"),
     get("jql", Product::Jira, "/rest/api/3/search/jql", "/rest/api/2/search"),
     get("page", Product::Confluence, "/api/v2/pages/{id}", "/rest/api/content/{id}"),
     get("cql", Product::Confluence, "/rest/api/search", "/rest/api/search"),
@@ -269,13 +271,34 @@ impl<'a> Client<'a> {
     /// A [`TrackerError`] naming the endpoint and the status or failure.
     pub fn get(&self, e: &Endpoint, base: &str, path_q: &str) -> Result<Got, TrackerError> {
         let shown = e.shown(self.cloud());
+        let start = Instant::now();
+        let r = self.fetch(e, base, path_q)?;
+        let text = std::str::from_utf8(&r.body).map_err(|_| {
+            self.err(&shown, &format!("HTTP {}: a {}-byte response that is not UTF-8", r.status, r.body.len()), Some(r.status))
+        })?;
+        let value = json::parse(text).map_err(|_| {
+            self.err(&shown, &format!("HTTP {}: malformed JSON in a {}-byte response", r.status, r.body.len()), Some(r.status))
+        })?;
+        Ok(Got { value, bytes: r.body.len(), ms: start.elapsed().as_millis(), pages: 1, endpoint: shown })
+    }
+
+    /// One GET, its redirects and retries: the successful response as it
+    /// came, any bytes (an attachment's file).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::get`].
+    pub fn fetch(&self, e: &Endpoint, base: &str, path_q: &str) -> Result<Response, TrackerError> {
+        let shown = e.shown(self.cloud());
         let mut url = format!("{base}{path_q}");
         let mut auth = Some(self.cred_for(e.product).map_err(|m| self.err(&shown, &m.to_string(), None))?.header());
-        let start = Instant::now();
         let (mut tries, mut hops) = (0u32, 0u32);
         loop {
             self.pace(&origin(&url));
-            self.debug_line(&format!("> {} {url}", e.method.name()));
+            // Off the site (a media store's signed redirect), the query may
+            // carry an access token of its own: the debug line leaves it out.
+            let shown_url = if auth.is_some() { url.as_str() } else { url.split(['?', '#']).next().unwrap_or("") };
+            self.debug_line(&format!("> {} {shown_url}", e.method.name()));
             self.debug_line(if auth.is_some() { "> Authorization: [redacted]" } else { "> (no Authorization: another origin)" });
             let req = Request { method: e.method, write: None, url: &url, auth, timeout: self.s.timeout(), max_bytes: self.max_bytes };
             let r = self.t.send(&req).map_err(|f| self.err(&shown, &f.describe(self.s.timeout()), None))?;
@@ -294,15 +317,7 @@ impl<'a> Client<'a> {
                         Some(401),
                     ));
                 }
-                200..=299 => {
-                    let text = std::str::from_utf8(&r.body).map_err(|_| {
-                        self.err(&shown, &format!("HTTP {}: a {}-byte response that is not UTF-8", r.status, r.body.len()), Some(r.status))
-                    })?;
-                    let value = json::parse(text).map_err(|_| {
-                        self.err(&shown, &format!("HTTP {}: malformed JSON in a {}-byte response", r.status, r.body.len()), Some(r.status))
-                    })?;
-                    return Ok(Got { value, bytes: r.body.len(), ms: start.elapsed().as_millis(), pages: 1, endpoint: shown });
-                }
+                200..=299 => return Ok(r),
                 301 | 302 | 303 | 307 | 308 => {
                     hops += 1;
                     if hops > 5 {
@@ -398,10 +413,67 @@ impl<'a> Client<'a> {
     /// As [`Client::get`]; a key that is not `A-Z 0-9 _ -` is refused first.
     pub fn issue(&self, key: &str) -> Result<Got, TrackerError> {
         let e = ep("issue");
-        if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !key_ok(key) {
             return Err(self.err(&e.shown(self.cloud()), "an issue key is letters, digits, - and _", None));
         }
         self.get(e, self.s.jira_base(), &e.path(self.cloud()).replace("{key}", &enc(key)))
+    }
+
+    /// One issue with only `fields` (a comma list of field ids).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::issue`].
+    pub fn issue_fields(&self, key: &str, fields: &str) -> Result<Got, TrackerError> {
+        let e = ep("issue");
+        if !key_ok(key) || !fields_ok(fields) {
+            return Err(self.err(&e.shown(self.cloud()), "an issue key is letters, digits, - and _", None));
+        }
+        self.get(e, self.s.jira_base(), &format!("{}?fields={fields}", e.path(self.cloud()).replace("{key}", &enc(key))))
+    }
+
+    /// Every comment of an issue, oldest first, following its pages up to
+    /// [`MAX_ITEMS`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::issue`].
+    pub fn comments(&self, key: &str) -> Result<Got, TrackerError> {
+        let e = ep("comments");
+        if !key_ok(key) {
+            return Err(self.err(&e.shown(self.cloud()), "an issue key is letters, digits, - and _", None));
+        }
+        let path = e.path(self.cloud()).replace("{key}", &enc(key));
+        let mut acc: Option<Got> = None;
+        loop {
+            let have = acc.as_ref().map_or(0, |a| count(&a.value, "comments"));
+            let page = (MAX_ITEMS - have).min(100);
+            let got = self.get(e, self.s.jira_base(), &format!("{path}?startAt={have}&maxResults={page}&orderBy=created"))?;
+            let n = count(&got.value, "comments");
+            let total = got.value.get("total").and_then(Value::as_u64).unwrap_or(0);
+            acc = Some(merge(acc, got, "comments"));
+            let have = have + n;
+            if n == 0 || (have as u64) >= total || have >= MAX_ITEMS {
+                break;
+            }
+        }
+        Ok(acc.expect("one page at least"))
+    }
+
+    /// An attachment's file: `id` digits, `name` its file name (Data
+    /// Center's path holds it). The site may redirect to its media store;
+    /// the credential stays behind when it leaves the origin.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::get`].
+    pub fn attachment(&self, id: &str, name: &str) -> Result<Response, TrackerError> {
+        let e = ep("attachment_content");
+        if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(self.err(&e.shown(self.cloud()), "an attachment id is digits", None));
+        }
+        let path = e.path(self.cloud()).replace("{id}", id).replace("{name}", &enc(name));
+        self.fetch(e, self.s.jira_base(), &path)
     }
 
     /// A JQL search, following its pages up to `limit` issues.
@@ -502,6 +574,11 @@ impl<'a> Client<'a> {
         }
         Ok(acc.expect("one page at least"))
     }
+}
+
+/// True for an issue key as a read takes it: letters, digits, `-` and `_`.
+fn key_ok(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The fields a JQL search asks for unless `--fields` names others: the
@@ -724,6 +801,7 @@ pub fn check_with(s: &Settings, ctx: &Ctx<'_>, out: &mut dyn Write, t: &dyn Tran
         }
     }
     w(out, &super::write::check_line(s, ctx, false))?;
+    w(out, &super::write::body_line(s, super::adf::BUILDER))?;
     w(out, &super::write::check_line(s, ctx, true))?;
     w(out, "note: these are the account's permissions; a scoped token's scopes are not visible to the API, so a read-only scoped token still shows the account's writes here and its writes fail with 400, 401 or 404. Reads are GET only; writes (atlas track comment, transition, edit, page-update) show their request and send nothing without --apply.")?;
     Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -946,6 +1024,154 @@ pub fn read_with(
     Ok(ExitCode::SUCCESS)
 }
 
+/// `atlas track comments KEY` and `atlas track attachments KEY [--out DIR]`.
+///
+/// # Errors
+///
+/// A read or file failure (the credential scrubbed out), or bad arguments.
+pub fn issue_extra_cli(s: &Settings, ctx: &Ctx<'_>, out: &mut dyn Write, word: &str, args: &[String]) -> Result<ExitCode, String> {
+    let curl = Curl::default();
+    issue_extra_with(s, ctx, out, word, args, &curl)
+}
+
+/// [`issue_extra_cli`] over a transport.
+///
+/// # Errors
+///
+/// As [`issue_extra_cli`].
+pub fn issue_extra_with(
+    s: &Settings,
+    ctx: &Ctx<'_>,
+    out: &mut dyn Write,
+    word: &str,
+    args: &[String],
+    t: &dyn Transport,
+) -> Result<ExitCode, String> {
+    let key = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or_else(|| format!("atlas track {word}: missing its issue key\n{}", super::USAGE))?;
+    let mut dir: Option<&str> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if word == "attachments" => {
+                i += 1;
+                dir = Some(args.get(i).ok_or_else(|| format!("atlas track {word}: --out needs a directory"))?);
+            }
+            a => return Err(format!("atlas track {word}: unknown argument {a:?}\n{}", super::USAGE)),
+        }
+        i += 1;
+    }
+    let c = client(s, ctx, t)?;
+    if word == "comments" {
+        let got = c.comments(key).map_err(|e| format!("atlas track comments: {e}"))?;
+        let all = got.value.get("comments").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let mut text = String::new();
+        for x in all {
+            let created = digest_str(x, "created");
+            text.push_str(&format!(
+                "--- {} {} {}\n{}\n",
+                json_text(x, "/id"),
+                x.pointer("/author/displayName").and_then(Value::as_str).unwrap_or("?"),
+                created.get(..16).unwrap_or(created),
+                digest::rich_md(x.get("body").unwrap_or(&Value::Null)).trim_end()
+            ));
+        }
+        let total = got.value.get("total").and_then(Value::as_u64).unwrap_or(all.len() as u64);
+        if (all.len() as u64) < total {
+            text.push_str(&format!("({} of {total} comments shown)\n", all.len()));
+        }
+        out.write_all(plain(&c.scrub(&text), true).as_bytes()).map_err(|e| e.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let got = c.issue_fields(key, "attachment").map_err(|e| format!("atlas track attachments: {e}"))?;
+    let mut ok = true;
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for a in got.value.pointer("/fields/attachment").and_then(Value::as_array).into_iter().flatten() {
+        let (id, name) = (json_text(a, "/id"), digest_str(a, "filename"));
+        let mut line = format!("{id}\t{}\t{}\t{}", plain(name, false), plain(digest_str(a, "mimeType"), false), json_text(a, "/size"));
+        if let Some(d) = dir {
+            // A name already saved in this run (any case) gets the id in front, so
+            // the second `image.png` does not replace the first. A file left in DIR
+            // by an earlier run is still replaced.
+            let own = if used.insert(name.to_lowercase()) { name.to_string() } else { format!("{id}-{name}") };
+            let own = if own == name || used.insert(own.to_lowercase()) { own } else { String::new() };
+            match save_attachment(&c, d, &id, name, &own) {
+                Ok(dest) => line.push_str(&format!("\t-> {dest}")),
+                Err(m) => {
+                    ok = false;
+                    line.push_str(&format!("\tnot saved: {m}"));
+                }
+            }
+        }
+        w(out, &c.scrub(&line))?;
+    }
+    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// A string or number at `ptr`, as text.
+fn json_text(v: &Value, ptr: &str) -> String {
+    match v.pointer(ptr) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// True for an attachment's file name that stays inside the directory it
+/// is saved to: no path separator, no `..`, no control character.
+pub fn safe_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+    {
+        return false;
+    }
+    // Windows device names are reserved with or without an extension.
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    !reserved
+}
+
+/// Strips terminal escape and control characters; a newline and a tab stay
+/// when `keep_lines` is set.
+fn plain(s: &str, keep_lines: bool) -> String {
+    s.chars().filter(|c| !c.is_control() || (keep_lines && matches!(c, '\n' | '\t'))).collect()
+}
+
+/// Downloads one attachment into `dir`; the path it was written to.
+/// `name` is what the issue calls it, `own` what it is saved as.
+fn save_attachment(c: &Client<'_>, dir: &str, id: &str, name: &str, own: &str) -> Result<String, String> {
+    if !safe_file_name(name) || !safe_file_name(own) {
+        return Err("the file name is not a plain file name (path separator, .., a colon or other character Windows refuses, a reserved name), so it is not written".into());
+    }
+    let r = c.attachment(id, name).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let dest = std::path::Path::new(dir).join(own);
+    if dest.parent() != Some(std::path::Path::new(dir)) {
+        return Err("the file would land outside the folder, so it is not written".into());
+    }
+    // Written to a new file beside it, then renamed over the name: a rename
+    // replaces the directory entry, so a symlink already at DEST is replaced,
+    // never followed to a file outside DIR.
+    let part = std::path::Path::new(dir).join(format!(".{own}.atlas-part-{}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+        std::io::Write::write_all(&mut f, &r.body)?;
+        std::fs::rename(&part, &dest)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", dest.display()));
+    }
+    Ok(dest.display().to_string())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -957,16 +1183,21 @@ pub(crate) mod tests {
     pub(crate) struct Script {
         pub answers: RefCell<Vec<Result<Response, Failure>>>,
         pub seen: RefCell<Vec<(String, String, bool, String)>>,
+        /// How long each request takes (a race test widens its window).
+        pub delay_ms: u64,
     }
 
     impl Script {
         pub(crate) fn new(a: Vec<Result<Response, Failure>>) -> Script {
-            Script { answers: RefCell::new(a.into_iter().rev().collect()), seen: RefCell::new(Vec::new()) }
+            Script { answers: RefCell::new(a.into_iter().rev().collect()), seen: RefCell::new(Vec::new()), delay_ms: 0 }
         }
     }
 
     impl Transport for Script {
         fn send(&self, r: &Request<'_>) -> Result<Response, Failure> {
+            if self.delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+            }
             self.seen.borrow_mut().push((
                 r.write.map_or(r.method.name(), |w| w.method.name()).to_string(),
                 r.url.to_string(),
@@ -1031,6 +1262,10 @@ pub(crate) mod tests {
             "/rest/api/2/mypermissions",
             "/rest/api/3/issue/{key}",
             "/rest/api/2/issue/{key}",
+            "/rest/api/3/issue/{key}/comment",
+            "/rest/api/2/issue/{key}/comment",
+            "/rest/api/3/attachment/content/{id}",
+            "/secure/attachment/{id}/{name}",
             "/rest/api/3/search/jql",
             "/rest/api/2/search",
             "/api/v2/pages/{id}",

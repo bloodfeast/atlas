@@ -266,6 +266,14 @@ impl Log {
 
     /// Writes the exit line, with the uptime and the responses written.
     pub fn exit(&self, why: Exit) {
+        append(&self.path, &self.exit_event(why));
+    }
+
+    /// The event text [`Log::exit`] appends (the line without its time, pid
+    /// and version), so a test can check what text reaches it without the
+    /// per-line file cost (#417).
+    #[doc(hidden)]
+    pub fn exit_event(&self, why: Exit) -> String {
         let reason = match why {
             Exit::Eof => "reason=eof".to_string(),
             Exit::Reexec => "reason=reexec".to_string(),
@@ -274,7 +282,7 @@ impl Log {
             Exit::Failed { site, at } => format!("reason=failed site={} at={}", site.code(), location(at)),
         };
         let up = self.started.elapsed().as_secs_f64();
-        append(&self.path, &format!("exit {reason} uptime={up:.1}s responses={}", responses()));
+        format!("exit {reason} uptime={up:.1}s responses={}", responses())
     }
 
     /// Installs a panic hook that writes a panic line here, then runs the
@@ -287,6 +295,14 @@ impl Log {
             previous(info);
         }));
     }
+}
+
+/// [`panic_line`] for a test (#417): the event the panic hook would append
+/// for a panic at `at` with `literal` as its `&'static str` payload, on the
+/// calling thread, without the per-line file cost.
+#[doc(hidden)]
+pub fn panic_event(at: Option<&Location<'_>>, literal: Option<&'static str>) -> String {
+    panic_line(at, literal)
 }
 
 /// The panic event: thread, location, and the message only when it is a

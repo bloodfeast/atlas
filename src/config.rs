@@ -213,6 +213,15 @@ pub struct ProfilesSpec {
     pub by_client: Vec<(String, String)>,
 }
 
+/// The pull profile's footer (`pull`, see [`crate::profile::FooterMode`]).
+#[derive(Debug, Clone, Default)]
+pub struct PullSpec {
+    /// `footer`: auto, on or off (default).
+    pub footer: Option<crate::profile::FooterMode>,
+    /// `footer_session_tokens`: the footer's budget for one conversation.
+    pub footer_session_tokens: Option<usize>,
+}
+
 /// The release check at session start (see `crate::update`).
 #[derive(Debug, Clone, Default)]
 pub struct UpdateSpec {
@@ -554,6 +563,8 @@ pub struct Config {
     pub worktrees: Option<crate::worktree_gc::WorktreesSpec>,
     /// The server profiles (`profiles.by_client`).
     pub profiles: Option<ProfilesSpec>,
+    /// The pull profile's footer (`pull`).
+    pub pull: Option<PullSpec>,
     /// The `lean` section, passed through unparsed: each package reads its
     /// own subsection (`handles`, `digests`, `routing`; `setup`, `startup`).
     pub lean: Option<Value>,
@@ -576,7 +587,7 @@ pub struct Config {
 /// The keys of the configuration file's top level that are not about
 /// projects.
 pub const TOP_KEYS: &[&str] =
-    &["db", "vaults", "sources", "ids", "wikilinks", "vault_id_keys", "refresh_limit", "watch", "rescan_interval_s", "bytes_per_token", "code", "semantic", "memory", "recall", "cap", "hooks", "compact", "orchestrate", "models", "update", "lean", "calibrate", "backlog", "pr_events", "project_tracking", "worktrees", "profiles"];
+    &["db", "vaults", "sources", "ids", "wikilinks", "vault_id_keys", "refresh_limit", "watch", "rescan_interval_s", "bytes_per_token", "code", "semantic", "memory", "recall", "cap", "hooks", "compact", "orchestrate", "models", "update", "lean", "calibrate", "backlog", "pr_events", "project_tracking", "worktrees", "profiles", "pull"];
 
 pub(crate) fn absolute(base: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() {
@@ -752,7 +763,7 @@ fn parse_orchestrate(v: &Value, base: &Path) -> Result<crate::orchestrate::Orche
         }
     }
     if let Some(jv) = f.get("judge") {
-        let g = Fields::new("orchestrate.judge", jv, &["enabled", "cells", "classifier", "mode", "log", "require_brief", "require_header", "speculative", "explore_every"])?;
+        let g = Fields::new("orchestrate.judge", jv, &["enabled", "cells", "classifier", "mode", "log", "require_brief", "require_header", "speculative", "explore_every", "explore_every_by_score"])?;
         o.judge_enabled = g.boolean("enabled")?;
         o.judge_cells = g.string("cells")?.map(PathBuf::from);
         o.judge_mode = named(&g, "mode", crate::taskjudge::JudgeMode::parse, "off, advisory or enforced")?;
@@ -763,6 +774,27 @@ fn parse_orchestrate(v: &Value, base: &Path) -> Result<crate::orchestrate::Orche
             Some(n) if n < 2 => return Err(g.bad("explore_every", "a whole number of at least 2 (one explore launch every N routed launches)")),
             n => n,
         };
+        if let Some(bv) = g.get("explore_every_by_score") {
+            let at = "orchestrate.judge.explore_every_by_score";
+            let m = bv.as_object().ok_or_else(|| g.bad("explore_every_by_score", "an object from score (0 to 5) to {\"every\", \"launches\"}"))?;
+            for (k, v) in m.iter() {
+                let score = k
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|s| *s <= 5)
+                    .ok_or_else(|| Error::InvalidArgument(format!("{at} key {k:?} must be a demand score, 0 to 5")))?;
+                let e = Fields::new(&format!("{at}.{k}"), v, &["every", "launches"])?;
+                let every = e.uint("every")?.ok_or_else(|| e.bad("every", "set: a whole number of at least 2"))?;
+                let launches = e.uint("launches")?.ok_or_else(|| e.bad("launches", "set: a whole number of at least 1"))?;
+                if every < 2 {
+                    return Err(e.bad("every", "a whole number of at least 2 (one explore launch every N routed launches at the score)"));
+                }
+                if launches < 1 {
+                    return Err(e.bad("launches", "a whole number of at least 1 (the routed launches at the score the cadence covers)"));
+                }
+                o.judge_explore_every_by_score.insert(score, crate::taskjudge::ScoreCadence { every, launches });
+            }
+        }
         if let Some(sv) = g.get("speculative") {
             let h = Fields::new("orchestrate.judge.speculative", sv, &["enabled", "pick"])?;
             let pick = match h.string("pick")? {
@@ -1191,6 +1223,14 @@ impl Config {
                 }
             }
             c.profiles = Some(ProfilesSpec { by_client });
+        }
+        if let Some(pv) = top.get("pull") {
+            let f = Fields::new(&format!("{pre}pull"), pv, &["footer", "footer_session_tokens"])?;
+            let footer = match f.string("footer")? {
+                None => None,
+                Some(m) => Some(crate::profile::FooterMode::parse(&m).map_err(|e| Error::InvalidArgument(format!("{pre}pull.footer: {e}")))?),
+            };
+            c.pull = Some(PullSpec { footer, footer_session_tokens: f.uint("footer_session_tokens")? });
         }
         if let Some(cv) = top.get("calibrate") {
             let f = Fields::new("calibrate", cv, &["auto", "skip", "handoff"])?;

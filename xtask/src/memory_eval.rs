@@ -518,7 +518,7 @@ fn invalid_facts(q: &Question, src: &str) -> Vec<String> {
     q.facts.iter().filter(|f| !holds(&h, f)).map(|f| f.join(" | ")).collect()
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+pub(crate) fn median(mut v: Vec<f64>) -> f64 {
     if v.is_empty() {
         return 0.0;
     }
@@ -585,6 +585,9 @@ pub struct Opts {
     /// A folder of subagent starts for (s): `starts.jsonl` (see
     /// [`parse_starts`]) and `memory.sqlite`, the store frozen with them.
     pub starts: Option<PathBuf>,
+    /// Run the pull arm last (see `pull_eval.rs`): the set asked of a pull
+    /// server with a `_meta` session, footer off and on.
+    pub pull: bool,
 }
 
 /// An off-topic prompt's label: `neg` (it should recall nothing) or the
@@ -1490,6 +1493,17 @@ pub fn run(o: &Opts) -> Result<bool, String> {
             println!("(s) skipped: {e}");
         }
         server.set_memory(settings.clone());
+    }
+
+    // (p) the pull arm, last: its footers write shown rows to the hook
+    // state, which no earlier part should see.
+    if o.pull {
+        let open_synced = || {
+            let mut s = open()?;
+            s.set_memory_sync(Some(settings.clone()));
+            Ok(s)
+        };
+        crate::pull_eval::run(&open_synced, &settings, &qs, bpt, o.rows)?;
     }
 
     Ok(ok)

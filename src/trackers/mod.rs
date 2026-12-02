@@ -32,10 +32,12 @@
 //! atlas track check                 config, variables present or absent, one whoami, write capability
 //! atlas track smoke [--issue KEY] [--page ID] [--jql Q] [--cql Q]   shapes and sizes only
 //! atlas track issue KEY | jql Q [--limit N] | page ID | cql Q [--limit N]   a digest; the raw response kept as a handle
+//! atlas track comments KEY | attachments KEY [--out DIR]   an issue's comments as text; its attachments, or their files
 //! atlas track snapshot ITEM [--status S --assignee A --summary T]   a queue item's ticket snapshot
-//! atlas track comment | transition | edit | page-update ...   writes, dry-run unless --apply
+//! atlas track comment | create | transition | edit | page-update ...   writes, dry-run unless --apply
 //! ```
 
+pub mod adf;
 pub mod api;
 pub mod digest;
 pub mod http;
@@ -95,7 +97,7 @@ impl AuthRef {
 }
 
 /// The Jira verbs a `writes.jira.PROJECT` list may name.
-pub const JIRA_VERBS: &[&str] = &["comment", "transition", "assignee", "labels", "sprint"];
+pub const JIRA_VERBS: &[&str] = &["comment", "create", "transition", "assignee", "labels", "sprint"];
 /// The Confluence verbs a `writes.confluence.SPACE` list may name.
 pub const CONFLUENCE_VERBS: &[&str] = &["page_update"];
 /// The journal lane applied writes go to when nothing names one.
@@ -629,12 +631,16 @@ impl Credential {
 pub const USAGE: &str = "usage: atlas track check
        atlas track smoke [--issue KEY] [--page ID] [--jql QUERY] [--cql QUERY]
        atlas track issue KEY
+       atlas track comments KEY
+       atlas track attachments KEY [--out DIR]
        atlas track jql QUERY [--limit N] [--fields LIST|*all]
        atlas track page ID
        atlas track cql QUERY [--limit N]
        atlas track snapshot ITEM [--status S --assignee A --summary T [--category C]]
        atlas track snapshot --all [--older-than DUR]
        atlas track comment KEY (--body TEXT | --body-file F) [--again] [--apply] [--lane L]
+       atlas track create PROJECT --summary S [--type T] [--parent KEY] [--labels a,b] [--sprint ID]
+                        [--assignee me|none|ACCOUNT_ID|QUERY] [--body TEXT | --body-file F] [--again] [--apply] [--lane L]
        atlas track transition KEY --to NAME|ID [--apply] [--lane L]
        atlas track edit KEY [--assignee me|none|ACCOUNT_ID|QUERY] [--labels-add a,b] [--labels-remove c]
                         [--sprint ID|none] [--apply] [--lane L]
@@ -649,7 +655,9 @@ confluence_token_env; pat_env on Data Center). An issue handle keeps the whole
 record; a jql handle keeps only the fields asked for. Writes show the exact
 request and send nothing without --apply; they need jira_write_token_env,
 confluence_write_token_env or pat_write_env and a writes allow-list, and each
-applied write is journaled. Setup: wiki/Project-tracking.md.";
+applied write is journaled. A comment's or a new issue's body takes
+@[ACCOUNT_ID|Name] mentions, **bold**, `code`, bare URLs and `- ` list lines
+on Cloud. Setup: wiki/Project-tracking.md.";
 
 /// What `atlas track` runs with.
 pub struct Ctx<'a> {
@@ -686,7 +694,8 @@ pub fn cli(args: &[String], ctx: &Ctx<'_>) -> std::result::Result<ExitCode, Stri
     let s = ctx.settings.ok_or("atlas track: no project_tracking.atlassian in the configuration (see wiki/Project-tracking.md)")?;
     let mut out = std::io::stdout().lock();
     match word {
-        "comment" | "transition" | "edit" | "page-update" => write::cli(word, &args[1..], ctx, s),
+        "comment" | "create" | "transition" | "edit" | "page-update" => write::cli(word, &args[1..], ctx, s),
+        "comments" | "attachments" => api::issue_extra_cli(s, ctx, &mut out, word, &args[1..]),
         "check" => api::check(s, ctx, &mut out),
         "smoke" => api::smoke(s, ctx, &mut out, &args[1..]),
         "issue" | "jql" | "page" | "cql" => {

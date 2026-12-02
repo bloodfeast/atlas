@@ -300,6 +300,8 @@ pub struct OrchestrateSpec {
     pub judge_speculative: Option<(String, String)>,
     /// `orchestrate.judge.explore_every` (default 5, at least 2).
     pub judge_explore_every: Option<usize>,
+    /// `orchestrate.judge.explore_every_by_score`: score to its own cadence.
+    pub judge_explore_every_by_score: std::collections::BTreeMap<usize, crate::taskjudge::ScoreCadence>,
     /// The work classifier (`orchestrate.judge.classifier`).
     pub judge_classifier: crate::taskjudge::ClassifierSettings,
     /// The folders a `worktree:NAME` resolves under (`orchestrate.worktree_roots`;
@@ -529,6 +531,7 @@ pub fn resolve(
             require_header: o.judge_require_header.unwrap_or(false),
             speculative: o.judge_speculative.clone(),
             explore_every: o.judge_explore_every,
+            explore_every_by_score: o.judge_explore_every_by_score.clone(),
         },
         worktree_roots: o.worktree_roots.clone(),
         runq_root: o.runq_root.clone(),

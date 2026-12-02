@@ -45,6 +45,7 @@ pub mod dirs;
 pub mod discussion;
 pub mod embed;
 pub mod error;
+mod footer;
 pub mod fsio;
 pub mod glob;
 pub mod goal;

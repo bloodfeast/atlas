@@ -1132,6 +1132,8 @@ pub struct Server {
     hook_hidden: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The server's own log, for the profile line.
     serve_log: Option<crate::serve_log::Log>,
+    /// The pull footer's state (see [`crate::footer`]).
+    footer: crate::footer::Footer,
 }
 
 /// Semantic search state: the model and vectors, loaded on first use.
@@ -1186,6 +1188,7 @@ impl Server {
             conversation: crate::profile::Conversation::None,
             hook_hidden: Default::default(),
             serve_log: None,
+            footer: Default::default(),
         }
     }
 
@@ -1440,6 +1443,7 @@ impl Server {
         if name != "hook" {
             answer = outgoing(read_only, args, answer);
             answer = self.with_card(name, args, answer);
+            answer = self.with_footer(read_only, args, answer);
         }
         // A hook answer is logged once, by the hook itself: its
         // `hook:<event>` row, with the keys it injected. A bare `hook` row
@@ -1484,6 +1488,30 @@ impl Server {
             Ok(Some(card)) => Answer::Text(format!("{}\n{text}", crate::hidden::scrub(&card))),
             _ => Answer::Text(text),
         }
+    }
+
+    /// The pull footer ([`crate::footer`]) on the end of a text answer:
+    /// related records for the call's own text, scoped by its conversation
+    /// key, or the once-told auto-off notice. Full, a JSON answer and a call
+    /// with no conversation key get none.
+    fn with_footer(&mut self, read_only: bool, args: &Value, answer: Answer) -> Answer {
+        // A write's text is what its own record says: it would point back
+        // at the record just filed.
+        if !read_only || !self.profile.profile.may_footer() {
+            return answer;
+        }
+        let Answer::Text(mut text) = answer else { return answer };
+        let settings = self.memory.as_ref().map(|m| &m.settings);
+        let hook_seen = self.dedup.hook_seen();
+        let scope = self.conversation.scope();
+        let after = self.footer.after(settings, hook_seen, scope.as_deref(), &crate::footer::query_of(args));
+        // The notice is no pointer list; a footer keeps only what the
+        // answer does not already show.
+        let after = after.and_then(|f| if f.starts_with(crate::hooks::FOOTER_HEAD) { crate::footer::without_shown(&f, &text) } else { Some(f) });
+        if let Some(f) = after {
+            crate::footer::append(&mut text, &f);
+        }
+        Answer::Text(text)
     }
 
     /// Serves the code index (`symbol`).

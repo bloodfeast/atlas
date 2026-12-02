@@ -994,6 +994,8 @@ pub fn build(spec: &TreeSpec, index: &str, disk: &Loaded, leaves: &[Leaf], embed
     }
     // Rebalance: split what is over, merge what is under, collapse a branch
     // left with one part.
+    // The memories each part listed on disk, to keep its name across a split.
+    let was_listed: HashMap<String, HashSet<String>> = disk.branches.iter().flat_map(|(_, h)| h.subs.iter()).map(|s| (s.file.clone(), s.leaves.iter().cloned().collect())).collect();
     let mut used: BTreeSet<String> = disk.hub_files.clone();
     // A part named like a memory would be ambiguous in the `slug` format.
     used.extend(leaves.iter().map(|l| format!("{}.md", l.stem)));
@@ -1051,9 +1053,24 @@ pub fn build(spec: &TreeSpec, index: &str, disk: &Loaded, leaves: &[Leaf], embed
         while i < hub.subs.len() {
             if hub.subs[i].leaves.len() > spec.hub_max {
                 churn.splits += 1;
-                let groups = split(&hub.subs[i].leaves, &mut vecs);
+                let mut groups = split(&hub.subs[i].leaves, &mut vecs);
+                // The part keeps its file name for the group that holds most
+                // of the memories it held (a name never moves to another
+                // topic); the larger group wins a tie.
+                // A part that kept none of them gives its name to no group:
+                // every group is named anew and the old name is retired.
+                let mut retire = false;
+                if let Some(old) = was_listed.get(&hub.subs[i].file) {
+                    let overlap = |g: usize| groups[g].iter().filter(|s| old.contains(*s)).count();
+                    let keep = (0..groups.len()).max_by_key(|&g| (overlap(g), groups[g].len(), std::cmp::Reverse(g))).unwrap_or(0);
+                    retire = overlap(keep) == 0;
+                    groups.swap(0, keep);
+                }
                 let mut it = groups.into_iter();
                 hub.subs[i].leaves = it.next().unwrap_or_default();
+                if retire {
+                    hub.subs[i].file = new_name(&hub.subs[i].leaves, &mut used);
+                }
                 hub.subs[i].title = None;
                 let mut at = i + 1;
                 for g in it {

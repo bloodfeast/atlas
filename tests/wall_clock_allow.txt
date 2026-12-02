@@ -38,7 +38,8 @@
 2 sleep tests/gate_timing.rs -- an ignored measure's lock holder, holding another writer's lock in bursts (#416); asserts nothing
 1 elapsed tests/calibrate.rs -- a sleep or poll used to order threads or processes, or a fake that is slow by sleeping; to become a signal, barrier or injected clock
 2 sleep tests/calibrate.rs -- a sleep or poll used to order threads or processes, or a fake that is slow by sleeping; to become a signal, barrier or injected clock
-1 elapsed tests/code.rs -- a give-up bound on a poll for an event (outcome fixed unless it hangs); to become a readiness signal
+2 elapsed tests/code.rs -- a give-up bound on a poll for an event (outcome fixed unless it hangs); to become a readiness signal; and an ignored latency measure that prints p50/p95
+1 sleep src/trackers/api.rs -- the scripted transport's request time, which widens the window of the racing-creates test so that it fails without the lock; to become a signal if the guard grows one
 1 sleep tests/code_cs.rs -- sleeps to move a file time past a clock tick; to set the time explicitly (File::set_modified)
 1 sleep tests/code_go.rs -- sleeps to move a file time past a clock tick; to set the time explicitly (File::set_modified)
 1 elapsed tests/code_lsp.rs -- deadline or budget timed on the real clock (a lingering server killed 5 s after exit); to move to an injected clock (virtual time)
