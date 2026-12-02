@@ -569,17 +569,33 @@ pub fn clear_canonical_cache() {
 /// so the hooks pay the file system calls once per path. A link created or
 /// moved later is not seen until [`clear_canonical_cache`].
 pub fn canonical(p: &Path) -> PathBuf {
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(d) => d.join(p),
-            Err(_) => return p.to_path_buf(),
-        }
-    };
+    let Some(abs) = absolute(p) else { return p.to_path_buf() };
     if let Some(hit) = canon_cache().lock().ok().and_then(|m| m.get(&abs).cloned()) {
         return hit;
     }
+    resolve_and_cache(abs)
+}
+
+/// [`canonical`] resolved now, not from the cache, which it leaves as it was
+/// (a link moved since the entry was made is [`canonical`]'s to keep until
+/// [`clear_canonical_cache`]): for an identity a link moved since it was
+/// cached must not keep, such as which repository a file is in.
+pub fn canonical_fresh(p: &Path) -> PathBuf {
+    let Some(abs) = absolute(p) else { return p.to_path_buf() };
+    canonical_uncached(&abs)
+}
+
+/// `p` made absolute against the working directory; `None` when that is
+/// unknown.
+fn absolute(p: &Path) -> Option<PathBuf> {
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        std::env::current_dir().ok().map(|d| d.join(p))
+    }
+}
+
+fn resolve_and_cache(abs: PathBuf) -> PathBuf {
     let out = canonical_uncached(&abs);
     if let Ok(mut m) = canon_cache().lock() {
         if m.len() >= CANON_CAP {
@@ -633,6 +649,41 @@ mod tests {
             assert_eq!(strip_verbatim(PathBuf::from(r"\\?\C:\w\x")), PathBuf::from(r"C:\w\x"));
             assert_eq!(strip_verbatim(PathBuf::from(r"\\?\UNC\host\share\x")), PathBuf::from(r"\\host\share\x"));
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A folder link, or `false` where this process may not make one.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let r = std::os::windows::fs::symlink_dir(target, link);
+        r.is_ok()
+    }
+
+    /// A fresh resolution answers for the moment and leaves the shared cache
+    /// as it was: a later plain `canonical` is not made to see a link that
+    /// moved, as the cache promises.
+    #[test]
+    fn canonical_fresh_leaves_the_cache_entry_alone() {
+        let base = std::env::temp_dir().join(format!("atlas-canon-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("a")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        let link = base.join("l");
+        if !link_dir(&base.join("a"), &link) {
+            eprintln!("skipped: this process cannot make a folder link");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let a = canonical(&base.join("a"));
+        let b = canonical(&base.join("b"));
+        assert_eq!(canonical(&link), a);
+        // A folder link goes by `remove_dir` on Windows, `remove_file` on Unix.
+        if cfg!(windows) { fs::remove_dir(&link) } else { fs::remove_file(&link) }.unwrap();
+        assert!(link_dir(&base.join("b"), &link));
+        assert_eq!(canonical_fresh(&link), b, "fresh sees the moved link");
+        assert_eq!(canonical(&link), a, "the cached entry is still the one first seen");
         let _ = fs::remove_dir_all(&base);
     }
 

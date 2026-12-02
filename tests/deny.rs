@@ -80,7 +80,7 @@ fn notes_and_folders_named_like_secrets_are_served_and_denied_targets_are_not() 
     let e = call_err(&mut s, "read_note", json!({"vault": "perf", "path": ".env.md"}));
     assert!(e.contains("dot"), "{e}");
     if links.is_empty() {
-        eprintln!("no symlink privilege here: the canonical-target cases are checked by the CLI test's junction only");
+        eprintln!("SKIPPED: no symlink privilege here, so the canonical-target cases are checked by the CLI test's junction only");
     }
     for rel in &links {
         let e = call_err(&mut s, "read_note", json!({"vault": "perf", "path": rel}));
@@ -126,7 +126,7 @@ fn cli_file_tools_refuse_denied_files() {
             assert!(!out.status.success() && !all.contains(SECRET) && all.contains("deny-list"), "{tool} link: {all}");
         }
     } else {
-        eprintln!("no symlink privilege here: path_denied's canonical check is covered by its unit test");
+        eprintln!("SKIPPED: no symlink privilege here, so path_denied's canonical check is covered by its unit test");
     }
 }
 

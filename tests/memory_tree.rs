@@ -698,3 +698,81 @@ fn a_hub_rewritten_by_an_older_build_is_repaired_at_the_same_fingerprint() {
     assert!(rebuilt, "an older build's hubs: served as they were");
     assert!(dangling.is_empty(), "an older build's hubs: the root still links {dangling:?}");
 }
+
+/// Each hub file in `index/` mapped to the memory stems it links.
+fn hub_members(dir: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for e in fs::read_dir(dir.join("index")).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".md") {
+            continue;
+        }
+        let stems = link_targets(&fs::read_to_string(e.path()).unwrap()).into_iter().filter_map(|t| t.strip_prefix("../").and_then(|s| s.strip_suffix(".md")).map(str::to_string)).collect();
+        out.insert(name, stems);
+    }
+    out
+}
+
+/// A hub keeps its file name across a rebuild that follows another hub's
+/// deletion: a name never moves to a group that is mostly other memories,
+/// and links from outside to a surviving hub still resolve.
+#[test]
+fn a_surviving_hub_keeps_its_name_when_a_sibling_is_deleted() {
+    let (_t, dir) = folder("tree-hub-names");
+    let s = spec();
+    rebuild(&dir, &s);
+    let before = hub_members(&dir);
+    let subs: Vec<&String> = before.keys().filter(|k| k.starts_with("alpha-")).collect();
+    assert!(subs.len() >= 2, "{before:?}");
+    let gone = subs[0].clone();
+    fs::remove_file(dir.join("index").join(&gone)).unwrap();
+    rebuild(&dir, &s);
+    let after = hub_members(&dir);
+    for (name, old) in &before {
+        // A branch hub lists parts, not memories: nothing to compare.
+        if *name == gone || old.is_empty() {
+            continue;
+        }
+        let new = after.get(name).unwrap_or_else(|| panic!("surviving hub {name} vanished: {after:?}"));
+        let kept = old.iter().filter(|m| new.contains(m)).count();
+        assert!(kept * 2 > old.len(), "{name} moved to another group: was {old:?}, now {new:?}");
+        // Not only a majority: the surviving hub keeps exactly the members
+        // it had (the deleted sibling's were other memories, and nothing
+        // was added), so a name that moved would show as lost members.
+        assert!(old.iter().all(|m| new.contains(m)), "{name} lost members: was {old:?}, now {new:?}");
+    }
+    let nav = tree::check(&dir, "MEMORY.md", &s).unwrap();
+    assert!(nav.problems.is_empty(), "{:?}", nav.problems);
+    assert!(!rebuild(&dir, &s).changed());
+}
+
+/// A part that must split and kept none of its old memories gives its old
+/// name to no group: every group is named anew and the old name is retired.
+#[test]
+fn a_split_part_with_none_of_its_old_memories_retires_its_name() {
+    let (_t, dir) = folder("tree-hub-retire");
+    let s = spec();
+    rebuild(&dir, &s);
+    let old_parts: Vec<String> = hub_members(&dir).into_keys().filter(|k| k.starts_with("alpha-")).collect();
+    assert!(old_parts.len() >= 2, "{old_parts:?}");
+    // Every alpha memory goes; more than hub_max new ones arrive, and with
+    // no part left holding anything they all land in the first part.
+    for i in 0..5 {
+        fs::remove_file(dir.join(format!("alpha-cache-{i}.md"))).unwrap();
+        fs::remove_file(dir.join(format!("alpha-render-{i}.md"))).unwrap();
+    }
+    // The cache part also holds the memory placed there by meaning.
+    fs::remove_file(dir.join("eviction-warmup.md")).unwrap();
+    for i in 0..9 {
+        let stem = format!("alpha-fresh-{i}");
+        write(&dir.join(format!("{stem}.md")), &mem(&stem, &format!("the fresh {} note number {i}", if i % 2 == 0 { "tunnel lamp" } else { "harbour ferry" }), "project", false, "Body."));
+    }
+    let churn = rebuild(&dir, &s);
+    assert!(churn.splits >= 1, "{churn:?}");
+    let after = hub_members(&dir);
+    let reused: Vec<&String> = old_parts.iter().filter(|p| after.contains_key(*p)).collect();
+    assert!(reused.is_empty(), "old part names given to groups with none of their memories: {reused:?}");
+    let nav = tree::check(&dir, "MEMORY.md", &s).unwrap();
+    assert!(nav.problems.is_empty(), "{:?}", nav.problems);
+    assert!(!rebuild(&dir, &s).changed());
+}

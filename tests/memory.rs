@@ -791,7 +791,7 @@ fn a_lines_ref_reaches_only_what_read_note_serves() {
     if linked {
         asks.push(format!("{name}:linked.md:1-1@000000000000"));
     } else {
-        eprintln!("no symlink privilege here: the link case is checked by read_below's unit test only");
+        eprintln!("SKIPPED: no symlink privilege here, so the link case is checked by read_below's unit test only");
     }
     for key in asks {
         let (refused, text) = match s.answer("recall", &json!({"key": key.clone()})) {

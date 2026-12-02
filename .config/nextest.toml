@@ -17,3 +17,10 @@ threads-required = 'num-test-threads'
 [[profile.default.overrides]]
 filter = 'binary(adversarial) & test(=hooks::hostile_prompts_and_events)'
 threads-required = 'num-test-threads'
+
+# pr_digest's route tests store hundreds of handles; one stalled the gate
+# for hours on a loaded disk (#352). A test that runs 3 minutes fails there
+# instead, naming itself, rather than stalling the gate.
+[[profile.default.overrides]]
+filter = 'binary(pr_digest)'
+slow-timeout = { period = '60s', terminate-after = 3 }

@@ -4317,3 +4317,35 @@ fn the_reindexer_starts_at_server_start() {
     })));
     rx.recv().expect("the opener ran with no note edited");
 }
+
+/// #444 review S2: a start that guessed another launch logs that launch's
+/// pointers under the agent's id. Once the guess is undone at the first
+/// tool call, those rows are the other launch's: they are not read back,
+/// so the agent's own context still points to a record the wrong start
+/// already pointed to.
+#[test]
+fn an_undone_start_s_logged_rows_are_not_read_back() {
+    let t = Temp::new("h444-undone-rows");
+    let s = context_settings(t.path(), SubagentContext::Recall);
+    seed(&s);
+    let a = Agents::new(t.path());
+    let mut h = Hooks::open(s.clone()).unwrap();
+    // Only tA waits; agent b is tB's, let through before a restart.
+    a.launch(&mut h, "tA", "Continue the gadget exporter: it writes with temp files and renames them into place.");
+    let wrong = a.start(&mut h, "b").context;
+    assert!(wrong.contains("rules:r00001"), "{wrong}");
+    // The wrong start's row under agent b, as the log thread writes it
+    // (written here so the test need not wait on that thread).
+    let conn = atlas::db::Connection::open(&s.index_db).unwrap();
+    conn.execute_batch(atlas::tokens::TOKEN_TABLE).unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO hook_inject(time, session, agent, transcript, hook, key, fts, cos, bytes, read) VALUES('2026-01-01T00:00:00Z', 's1', 'b', '', 'SubagentStart', 'rules:r00001', 1.0, NULL, {}, 0)",
+        wrong.len()
+    ))
+    .unwrap();
+    let own = "Fix the gadget exporter: it writes with temp files and renames them into place.";
+    a.agent("b", Some("tB"), own);
+    let c = a.tool(&mut h, "b").context;
+    assert!(c.starts_with("atlas: correction:"), "{c}");
+    assert!(c.contains("rules:r00001"), "the other launch's rows were read back: {c}");
+}

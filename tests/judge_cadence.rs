@@ -570,3 +570,117 @@ fn the_after_keyword_is_case_insensitive() {
     assert_eq!(ask("Judge: continue AFTER ag1."), Ask::Continue(Some("ag1".into())));
     assert_eq!(ask("Judge: climb opus/high After ag1"), Ask::Climb("opus".into(), "high".into(), Some("ag1".into())));
 }
+
+// ---- per-score explore cadence (orchestrate.judge.explore_every_by_score) ----
+
+use atlas::taskjudge::ScoreCadence;
+
+fn by_score(text: &str) -> Result<std::collections::BTreeMap<usize, ScoreCadence>, String> {
+    let c = atlas::config::Config::parse(text, Path::new(".")).map_err(|e| e.to_string())?;
+    Ok(atlas::orchestrate::resolve(c.orchestrate.as_ref(), None, None, |_| None).judge.explore_every_by_score)
+}
+
+fn cfg(body: &str) -> String {
+    format!(r#"{{"orchestrate": {{"judge": {{"explore_every_by_score": {body}}}}}}}"#)
+}
+
+#[test]
+fn explore_every_by_score_reads_config() {
+    assert!(by_score(r#"{"orchestrate": {"judge": {"enabled": true}}}"#).unwrap().is_empty());
+    let m = by_score(&cfg(r#"{"4": {"every": 2, "launches": 30}, "5": {"every": 3, "launches": 1}}"#)).unwrap();
+    assert_eq!(m.get(&4), Some(&ScoreCadence { every: 2, launches: 30 }));
+    assert_eq!(m.get(&5), Some(&ScoreCadence { every: 3, launches: 1 }));
+}
+
+#[test]
+fn explore_every_by_score_rejects_bad_entries() {
+    let bad = |body: &str, want: &str| {
+        let e = by_score(&cfg(body)).unwrap_err();
+        assert!(e.contains("orchestrate.judge.explore_every_by_score") && e.contains(want), "{body}: {e}");
+    };
+    bad(r#"{"4": {"every": 1, "launches": 30}}"#, "at least 2");
+    bad(r#"{"4": {"every": 0, "launches": 30}}"#, "at least 2");
+    bad(r#"{"4": {"every": 2, "launches": 0}}"#, "at least 1");
+    bad(r#"{"6": {"every": 2, "launches": 30}}"#, "0 to 5");
+    bad(r#"{"high": {"every": 2, "launches": 30}}"#, "0 to 5");
+    bad(r#"{"4": {"every": 2}}"#, "launches");
+    bad(r#"{"4": {"launches": 3}}"#, "every");
+    bad(r#"{"4": 2}"#, "every");
+    bad(r#"[]"#, "object");
+}
+
+/// Score 5 (the kind source's builder score) on every 2nd launch for 3 launches, then the
+/// default every 5.
+fn scored_fx(tag: &str, rows: &str) -> Fx {
+    let mut f = fx(tag, rows);
+    f.s.orchestrate.judge.explore_every_by_score.insert(5, ScoreCadence { every: 2, launches: 3 });
+    f
+}
+
+fn counter_file(f: &Fx) -> Value {
+    json::parse(&std::fs::read_to_string(f.t.path().join("state").join("judge-explore.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn a_score_cadence_overrides_the_default_until_its_launches_are_spent() {
+    let f = scored_fx("tjc-score", "");
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    // Launch 1 of 3: not due (every 2).
+    admitted(&mut h, &f, "", "opus", "medium", "p1");
+    // Launch 2 is the explore launch under every 2, and the denial names the cadence and the count left.
+    let d = denied(&mut h, &f, "", "opus", "medium");
+    assert!(d.contains("the explore launch is due"), "{d}");
+    assert!(d.contains("score 5 cadence") && d.contains("every 2") && d.contains("2 of 3 launches left"), "{d}");
+    let a = admitted(&mut h, &f, "Judge: explore", "sonnet", "medium", "x1");
+    assert!(a.context.contains("score 5 cadence") && a.context.contains("every 2"), "{}", a.context);
+    // Launch 3 of 3, routed at the pick: not due after the explore reset.
+    admitted(&mut h, &f, "", "opus", "medium", "p2");
+    // The 3 launches are spent: the default every 5 applies from a zero global counter,
+    // so four routed launches pass and the 5th is the explore launch.
+    for i in 0..4 {
+        admitted(&mut h, &f, "", "opus", "medium", &format!("q{i}"));
+    }
+    let d = denied(&mut h, &f, "", "opus", "medium");
+    assert!(d.contains("the explore launch is due"), "{d}");
+    assert!(d.contains("every 5") && d.contains("spent"), "{d}");
+}
+
+#[test]
+fn score_counters_persist_beside_the_explore_counter() {
+    let f = scored_fx("tjc-score-file", &routed(2));
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    admitted(&mut h, &f, "", "opus", "medium", "p1");
+    let c = counter_file(&f);
+    assert_eq!(c["by_score"]["5"]["routed"].as_u64(), Some(1), "{c:?}");
+    assert_eq!(c["by_score"]["5"]["since"].as_u64(), Some(1), "{c:?}");
+    // The default counter (seeded 2 from the log) is not moved by a launch under a score cadence.
+    assert_eq!(c["since_explore"].as_u64(), Some(2), "{c:?}");
+    // A reopened hook server reads the counters back: launch 2 is the explore launch.
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    let d = denied(&mut h, &f, "", "opus", "medium");
+    assert!(d.contains("the explore launch is due") && d.contains("2 of 3 launches left"), "{d}");
+    admitted(&mut h, &f, "Judge: explore", "sonnet", "medium", "x1");
+    let c = counter_file(&f);
+    assert_eq!((c["by_score"]["5"]["routed"].as_u64(), c["by_score"]["5"]["since"].as_u64()), (Some(2), Some(0)), "{c:?}");
+}
+
+#[test]
+fn another_scores_cadence_does_not_touch_this_launch() {
+    let mut f = fx("tjc-score-other", &routed(2));
+    f.s.orchestrate.judge.explore_every = Some(3);
+    f.s.orchestrate.judge.explore_every_by_score.insert(4, ScoreCadence { every: 2, launches: 30 });
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    let d = denied(&mut h, &f, "", "opus", "medium");
+    assert!(d.contains("the explore launch is due") && !d.contains("score 4"), "{d}");
+    admitted(&mut h, &f, "Judge: explore", "sonnet", "medium", "x1");
+    assert!(!f.t.path().join("state").join("judge-explore.json").exists() || counter_file(&f)["by_score"].is_null());
+}
+
+#[test]
+fn a_climb_or_brandon_named_launch_is_not_counted_under_a_score_cadence() {
+    let f = scored_fx("tjc-score-climb", &gadget("opus/medium", "sonnet/medium", ", \"explore\": true"));
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    admitted(&mut h, &f, "Judge: climb opus/medium", "opus", "medium", "c1");
+    let c = std::fs::read_to_string(f.t.path().join("state").join("judge-explore.json")).ok().and_then(|t| json::parse(&t).ok());
+    assert!(c.is_none_or(|c| c["by_score"]["5"]["routed"].is_null()), "a climb moved the score counter");
+}

@@ -81,13 +81,25 @@ fn comment(body: &str) -> WriteArgs {
 
 /// Runs a write over a scripted transport in `dir` (its stores), at `now_s`.
 fn exec_at(s: &Settings, w: &WriteArgs, answers: Vec<Result<Response, Failure>>, dir: &Path, now_s: u64) -> (Reply, Script, Vec<Duration>) {
+    exec_built(s, w, answers, dir, now_s, crate::trackers::adf::BUILDER)
+}
+
+/// [`exec_at`] with the Cloud body builder given.
+fn exec_built(
+    s: &Settings,
+    w: &WriteArgs,
+    answers: Vec<Result<Response, Failure>>,
+    dir: &Path,
+    now_s: u64,
+    body: crate::trackers::adf::Builder,
+) -> (Reply, Script, Vec<Duration>) {
     let t = Script::new(answers);
     let waits = RefCell::new(Vec::new());
     let sleep = |d: Duration| waits.borrow_mut().push(d);
     let db = dir.join("atlas.db");
     let store = dir.join("memory.sqlite");
     let ctx = Ctx { settings: Some(s), db: &db, lean: None, store: &store, env: &env };
-    let reply = run(&ctx, s, &Env { t: &t, sleep: &sleep, now_s }, w);
+    let reply = run(&ctx, s, &Env { t: &t, sleep: &sleep, now_s, body }, w);
     let waited = waits.borrow().clone();
     (reply, t, waited)
 }
@@ -199,7 +211,7 @@ fn the_write_configuration_is_checked_at_load() {
     let same = cfg(r#""jira_write_token_env": "T""#).unwrap().unwrap();
     assert_eq!(same.write_auth(false).unwrap(), same.auth);
     let e = cfg(r#""writes": {"jira": {"PROJ": ["comment", "delete"]}}"#).unwrap_err();
-    assert!(e.contains("unknown verb \"delete\"") && e.contains("comment, transition, assignee, labels, sprint"), "{e}");
+    assert!(e.contains("unknown verb \"delete\"") && e.contains("comment, create, transition, assignee, labels, sprint"), "{e}");
     let e = cfg(r#""writes": {"confluence": {"ENG": ["comment"]}}"#).unwrap_err();
     assert!(e.contains("page_update"), "{e}");
     assert!(cfg(r#""pat_write_env": "WP""#).unwrap_err().contains("Data Center"));
@@ -378,7 +390,7 @@ fn edits_use_the_update_form_and_resolve_people_and_the_sprint_field() {
     // me, and an account id taken as is.
     let w = WriteArgs { assignee: Some("me".into()), apply: true, ..a(Verb::Edit, "PROJ-12") };
     let (_, t, _) = exec(&s, &w, vec![issue(), r(200, &fixture("atlassian/jira-myself.json")), r(204, "")], "edit-me");
-    assert_eq!(last_body(&t).pointer("/fields/assignee/accountId").and_then(|v| v.as_str()), Some("5b10ac8d82e05b22cc7d4ef5"));
+    assert_eq!(last_body(&t).pointer("/fields/assignee/accountId").and_then(|v| v.as_str()), Some("000000000000000000000001"));
     assert_eq!(t.seen.borrow()[1].1, "https://w.example.atlassian.net/rest/api/3/myself");
     let w = WriteArgs { assignee: Some("none".into()), apply: true, ..a(Verb::Edit, "PROJ-12") };
     let (_, t, _) = exec(&s, &w, vec![issue(), r(204, "")], "edit-none");
@@ -822,7 +834,6 @@ fn write_replies_stay_compact() {
 
 #[test]
 fn the_write_calls_are_listed_and_the_reads_stay_reads() {
-    let s = cloud();
     let labels =
         WriteArgs { labels_add: vec!["a".into()], assignee: Some("me".into()), sprint: Some("1".into()), ..a(Verb::Edit, "PROJ-12") };
     let to = WriteArgs { to: Some("Done".into()), ..a(Verb::Transition, "PROJ-12") };
@@ -831,9 +842,17 @@ fn the_write_calls_are_listed_and_the_reads_stay_reads() {
         (to, vec![r(200, &state("In Progress")), transitions(), r(204, "")]),
         (labels, vec![issue(), r(200, &fixture("atlassian/jira-myself.json")), r(200, &fixture("atlassian/writes/jira-fields.json")), r(204, "")]),
         (page_update("<p>x</p>"), vec![r(200, &page(6, BODY)), r(200, &page(7, "x"))]),
+        (
+            WriteArgs { assignee: Some("me".into()), sprint: Some("1".into()), ..create("x") },
+            vec![r(200, &fixture("atlassian/jira-myself.json")), r(200, &fixture("atlassian/writes/jira-fields.json")), issue_created()],
+        ),
     ];
+    let s = cloud_cfg(
+        r#""writes": {"jira": {"PROJ": ["comment","create","transition","assignee","labels","sprint"]}, "confluence": {"4456": ["page_update"]}}"#,
+    );
     for (w, answers) in runs {
-        let (_, t, _) = exec(&s, &applied(w), answers, "listed");
+        let (rep, t, _) = exec(&s, &applied(w), answers, "listed");
+        assert_eq!(rep.code, 0, "{rep:?}");
         for (m, url, _, cfg) in t.seen.borrow().iter() {
             let path = url.trim_start_matches(SITE).trim_start_matches("/wiki").split('?').next().unwrap();
             let matches = |tpl: &str| {
@@ -950,6 +969,7 @@ fn check_names_the_write_variables_and_the_allowed_verbs() {
     super::api::check_with(&s, &ctx, &mut out, &t).unwrap();
     let o = String::from_utf8(out).unwrap();
     assert!(o.contains("jira write token: WT set; allowed verbs 5 (1 project)"), "{o}");
+    assert!(o.contains("jira body: adf-rich (rich bodies supported"), "{o}");
     assert!(o.contains("confluence write token: WCT set; allowed verbs 1 (1 space)"), "{o}");
     assert!(!o.contains(WRITE) && !o.contains("atlas itself sends GET only"), "{o}");
     let ro = Settings::from_config(Some(
@@ -1038,7 +1058,7 @@ fn size_cases() -> json::Value {
             vec![issue(), r(200, &fixture("atlassian/jira-myself.json")), r(200, &fixture("atlassian/writes/jira-fields.json")), r(204, "")],
             "atlas track edit PROJ-12 --assignee me --labels-add release --labels-remove draft --sprint 42 --apply".into(),
             vec![json::to_string(
-                &json!({"cloudId": cloud_id, "issueIdOrKey": "PROJ-12", "fields": {"assignee": {"accountId": "5b10ac8d82e05b22cc7d4ef5"}, "labels": ["release", "staging"], "customfield_10020": 42}}),
+                &json!({"cloudId": cloud_id, "issueIdOrKey": "PROJ-12", "fields": {"assignee": {"accountId": "000000000000000000000001"}, "labels": ["release", "staging"], "customfield_10020": 42}}),
             )],
             vec![fx("jira-issue.json")],
         ),
@@ -1300,4 +1320,398 @@ fn a_write_request_caps_its_reply_at_4_mib() {
         assert_eq!(sent.len(), 1, "{:?}: one write", w.verb);
         assert!(sent[0].3.contains("max-filesize = 4194304\n"), "{:?}: the write's reply is capped at 4 MiB", w.verb);
     }
+}
+
+fn create(summary: &str) -> WriteArgs {
+    WriteArgs { summary: Some(summary.into()), ..a(Verb::Create, "PROJ") }
+}
+
+fn create_cfg() -> Settings {
+    cloud_cfg(r#""writes": {"jira": {"PROJ": ["comment","create"]}}"#)
+}
+
+fn issue_created() -> Result<Response, Failure> {
+    r(201, &fixture("atlassian/writes/jira-issue-created.json"))
+}
+
+/// The prototype's create (jira.py, 2026-11-30: PROJ-1 with a parent,
+/// labels, the assignee and sprint 4242 as an int): the same fields, in
+/// one POST, the sprint field found in the field list.
+#[test]
+fn create_posts_one_issue_with_its_fields_and_prints_its_key() {
+    let w = WriteArgs {
+        issue_type: Some("Bug".into()),
+        parent: Some("PROJ-681".into()),
+        labels: vec!["a".into(), "b".into()],
+        sprint: Some("4242".into()),
+        assignee: Some("me".into()),
+        body: Some("Why: **now**\n- one".into()),
+        apply: true,
+        ..create("atlas track create smoke test")
+    };
+    let answers =
+        vec![r(200, &fixture("atlassian/jira-myself.json")), r(200, &fixture("atlassian/writes/jira-fields.json")), issue_created()];
+    let (rep, t, dir) = exec(&create_cfg(), &w, answers, "create");
+    assert_eq!(rep.code, 0, "{rep:?}");
+    assert!(rep.text.starts_with("PROJ-99 created: Bug in PROJ journal:PROJECT-TRACKING:"), "{}", rep.text);
+    assert_eq!(writes(&t), vec![("POST".to_string(), format!("{SITE}/rest/api/3/issue"))]);
+    let b = last_body(&t);
+    let desc = json::to_string(&crate::trackers::adf::doc("Why: **now**\n- one"));
+    assert_eq!(
+        json::to_string(&b),
+        format!(
+            r#"{{"fields":{{"project":{{"key":"PROJ"}},"summary":"atlas track create smoke test","issuetype":{{"name":"Bug"}},"description":{desc},"parent":{{"key":"PROJ-681"}},"labels":["a","b"],"assignee":{{"accountId":"000000000000000000000001"}},"customfield_10020":4242}}}}"#
+        )
+    );
+    // No issue read: there is none yet. The reads are the account and the field list.
+    let gets: Vec<String> = t.seen.borrow().iter().filter(|x| x.0 == "GET").map(|x| x.1.clone()).collect();
+    assert_eq!(gets, vec![format!("{SITE}/rest/api/3/myself"), format!("{SITE}/rest/api/3/field")]);
+    let j = journal(&dir, "PROJECT-TRACKING");
+    assert_eq!(j.len(), 1);
+    assert!(j[0].title.starts_with("track create PROJ: PROJ-99 created"), "{}", j[0].title);
+    // The least: a summary, the type Task, nothing else read.
+    let (rep, t, _) = exec(&create_cfg(), &applied(create("x")), vec![issue_created()], "create-min");
+    assert_eq!(rep.code, 0, "{rep:?}");
+    assert_eq!(json::to_string(&last_body(&t)), r#"{"fields":{"project":{"key":"PROJ"},"summary":"x","issuetype":{"name":"Task"}}}"#);
+    assert_eq!(t.seen.borrow().len(), 1);
+    // A name is looked up among the project's assignable accounts; none is null.
+    let named = WriteArgs { assignee: Some("avery".into()), ..applied(create("x")) };
+    let (_, t, _) = exec(&create_cfg(), &named, vec![r(200, "[{\"accountId\":\"abc123\"}]"), issue_created()], "create-named");
+    assert!(t.seen.borrow()[0].1.ends_with("/rest/api/3/user/assignable/search?project=PROJ&query=avery"), "{:?}", t.seen.borrow());
+    assert_eq!(last_body(&t).pointer("/fields/assignee/accountId").and_then(|v| v.as_str()), Some("abc123"));
+    let nobody = WriteArgs { assignee: Some("none".into()), ..applied(create("x")) };
+    let (_, t, _) = exec(&create_cfg(), &nobody, vec![issue_created()], "create-none");
+    assert!(matches!(last_body(&t).pointer("/fields/assignee/accountId"), Some(json::Value::Null)));
+    assert!(last_body(&t).pointer("/fields/customfield_10020").is_none(), "no --sprint, no sprint field");
+}
+
+#[test]
+fn create_is_dry_run_gated_and_never_retried() {
+    let s = create_cfg();
+    // Dry-run: the request shown, nothing sent, nothing journaled.
+    let (rep, t, dir) = exec(&s, &create("Hello"), vec![], "create-dry");
+    assert!(rep.code == 0 && rep.text.starts_with(&format!("POST {SITE}/rest/api/3/issue\n")), "{}", rep.text);
+    assert!(rep.text.contains("create: Task in PROJ; summary \"Hello\"") && rep.text.ends_with("send: add --apply"), "{}", rep.text);
+    assert!(writes(&t).is_empty() && journal(&dir, "PROJECT-TRACKING").is_empty());
+    // The allow-list names create per project; a key or the verb missing refuses before any request.
+    for (cfg, target) in [(cloud(), "PROJ"), (s.clone(), "OTHER")] {
+        let (rep, t, _) = exec(&cfg, &WriteArgs { target: target.into(), ..applied(create("x")) }, vec![], "create-refused");
+        assert!(rep.code == 2 && rep.text.contains(&format!("create is not allowed for Jira project {target}")), "{}", rep.text);
+        assert!(t.seen.borrow().is_empty());
+    }
+    // Arguments checked before any request.
+    for (w, why) in [
+        (a(Verb::Create, "PROJ"), "needs --summary"),
+        (create("two\nlines"), "one line"),
+        (WriteArgs { parent: Some("681".into()), ..create("x") }, "--parent is an issue key"),
+        (WriteArgs { sprint: Some("Sprint 9".into()), ..create("x") }, "numeric sprint id"),
+        (WriteArgs { labels: vec!["a b".into()], ..create("x") }, "no spaces"),
+        (WriteArgs { target: "PROJ-1".into(), ..create("x") }, "a project key is"),
+    ] {
+        let (rep, t, _) = exec(&s, &applied(w), vec![], "create-bad");
+        assert!(rep.code == 2 && rep.text.contains(why) && rep.text.ends_with("nothing sent"), "{why}: {}", rep.text);
+        assert!(t.seen.borrow().is_empty(), "{why}");
+    }
+    // A server error or a lost connection is never retried: a second POST would be a second issue.
+    for answer in [r(503, "{}"), Err(Failure::Timeout)] {
+        let (rep, t, dir) = exec(&s, &applied(create("x")), vec![answer, issue_created()], "create-5xx");
+        assert_eq!(writes(&t).len(), 1, "{rep:?}");
+        assert!(rep.code == 1 && rep.text.contains("outcome unknown: check with atlas track jql \"project = PROJ"), "{}", rep.text);
+        assert_eq!(journal(&dir, "PROJECT-TRACKING").len(), 1);
+    }
+    // The same create again within ten minutes needs --again.
+    let dir = tdir("create-again");
+    let (first, _, _) = exec_at(&s, &applied(create("same")), vec![issue_created()], &dir, 1_000_000);
+    assert_eq!(first.code, 0, "{first:?}");
+    let (rep, t, _) = exec_at(&s, &applied(create("same")), vec![issue_created()], &dir, 1_000_060);
+    assert!(rep.code == 2 && rep.text.contains("the same issue was created 60 s ago") && writes(&t).is_empty(), "{}", rep.text);
+    let (rep, _, _) = exec_at(&s, &WriteArgs { again: true, ..applied(create("same")) }, vec![issue_created()], &dir, 1_000_060);
+    assert_eq!(rep.code, 0, "{rep:?}");
+    // Data Center: the description is the text as it is, the assignee a name.
+    let dcs = Settings::from_config(Some(
+        &json::parse(r#"{"atlassian": {"site": "https://jira.example.com", "pat_env": "P", "pat_write_env": "WP", "min_interval_ms": 0, "writes": {"jira": {"PROJ": ["create"]}}}}"#).unwrap(),
+    ))
+    .unwrap()
+    .unwrap();
+    let w = WriteArgs { body: Some("**as is**".into()), assignee: Some("me".into()), ..applied(create("x")) };
+    let (rep, t, _) = exec(&dcs, &w, vec![r(200, r#"{"name":"avery"}"#), r(201, r#"{"id":"5","key":"PROJ-5"}"#)], "create-dc");
+    assert!(rep.text.starts_with("PROJ-5 created"), "{}", rep.text);
+    assert_eq!(writes(&t)[0].1, "https://jira.example.com/rest/api/2/issue");
+    assert_eq!(last_body(&t).pointer("/fields/description").and_then(|v| v.as_str()), Some("**as is**"));
+    assert_eq!(last_body(&t).pointer("/fields/assignee/name").and_then(|v| v.as_str()), Some("avery"));
+}
+
+#[test]
+fn a_comment_carries_mentions_marks_and_lists_on_cloud() {
+    let text = "cc @[000000000000000000000001|Bob] **done**\n- `x` at https://e.com/a.";
+    let (rep, t, _) = exec(&cloud(), &applied(comment(text)), vec![issue(), created()], "rich");
+    assert_eq!(rep.code, 0, "{rep:?}");
+    let b = last_body(&t);
+    assert_eq!(json::to_string(b.get("body").unwrap()), json::to_string(&crate::trackers::adf::doc(text)));
+    assert_eq!(b.pointer("/body/content/0/content/1/type").and_then(|v| v.as_str()), Some("mention"));
+    assert_eq!(b.pointer("/body/content/1/type").and_then(|v| v.as_str()), Some("bulletList"));
+}
+
+#[test]
+fn create_flags_are_parsed_and_kept_to_their_verb() {
+    let argv = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let w = WriteArgs::from_argv(
+        Verb::Create,
+        &argv(&[
+            "PROJ",
+            "--summary",
+            "S",
+            "--type",
+            "Bug",
+            "--parent",
+            "PROJ-1",
+            "--labels",
+            "a, b",
+            "--sprint",
+            "7",
+            "--assignee",
+            "me",
+            "--body",
+            "d",
+            "--apply",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        w,
+        WriteArgs {
+            summary: Some("S".into()),
+            issue_type: Some("Bug".into()),
+            parent: Some("PROJ-1".into()),
+            labels: vec!["a".into(), "b".into()],
+            sprint: Some("7".into()),
+            assignee: Some("me".into()),
+            body: Some("d".into()),
+            apply: true,
+            ..a(Verb::Create, "PROJ")
+        }
+    );
+    assert!(WriteArgs::from_argv(Verb::Create, &argv(&["--summary", "S"])).unwrap_err().contains("missing its project key"));
+    assert!(WriteArgs::from_argv(Verb::Create, &argv(&["PROJ", "--labels-add", "a"]))
+        .unwrap_err()
+        .contains("--labels-add is for atlas track edit"));
+    assert!(WriteArgs::from_argv(Verb::Edit, &argv(&["PROJ-1", "--labels", "a"]))
+        .unwrap_err()
+        .contains("--labels is for atlas track create"));
+    assert_eq!(Verb::parse("create"), Some(Verb::Create));
+    // The op keeps its four verbs: create is the command line's.
+    let m = match json::parse(r#"{"verb":"create","target":"PROJ"}"#).unwrap() {
+        json::Value::Object(m) => m,
+        _ => panic!(),
+    };
+    assert!(WriteArgs::from_map(&m).unwrap_err().contains("atlas track create"));
+}
+
+#[test]
+fn a_duplicate_is_matched_on_the_same_site_only() {
+    let dir = tdir("dup-site");
+    let (first, _, _) = exec_at(&create_cfg(), &applied(create("same")), vec![issue_created()], &dir, 1_000_000);
+    assert_eq!(first.code, 0, "{first:?}");
+    // Another Jira with a project of the same key, the same store and lane: not a duplicate.
+    let other = Settings { site: "https://other.example.atlassian.net".into(), ..create_cfg() };
+    let (rep, t, _) = exec_at(&other, &applied(create("same")), vec![issue_created()], &dir, 1_000_060);
+    assert_eq!(rep.code, 0, "{rep:?}");
+    assert_eq!(writes(&t)[0].1, "https://other.example.atlassian.net/rest/api/3/issue");
+    // The first site again: refused.
+    let (rep, _, _) = exec_at(&create_cfg(), &applied(create("same")), vec![issue_created()], &dir, 1_000_090);
+    assert!(rep.code == 2 && rep.text.contains("the same issue was created 90 s ago"), "{}", rep.text);
+}
+
+#[test]
+fn a_duplicate_create_is_matched_across_lanes_and_on_project_summary_parent() {
+    let dir = tdir("dup-lane");
+    let (first, _, _) = exec_at(&create_cfg(), &applied(create("same")), vec![issue_created()], &dir, 1_000_000);
+    assert_eq!(first.code, 0, "{first:?}");
+    // Another lane, the same create: refused.
+    let other_lane = WriteArgs { lane: Some("OTHER".into()), ..applied(create("same")) };
+    let (rep, _, _) = exec_at(&create_cfg(), &other_lane, vec![issue_created()], &dir, 1_000_060);
+    assert!(rep.code == 2 && rep.text.contains("the same issue was created 60 s ago"), "{}", rep.text);
+    // Other labels are still the same issue; another parent is not.
+    let labelled = WriteArgs { labels: vec!["x".into()], ..applied(create("same")) };
+    let (rep, _, _) = exec_at(&create_cfg(), &labelled, vec![issue_created()], &dir, 1_000_070);
+    assert_eq!(rep.code, 2, "{}", rep.text);
+    let child = WriteArgs { parent: Some("PROJ-5".into()), ..applied(create("same")) };
+    let (rep, _, _) = exec_at(&create_cfg(), &child, vec![issue_created()], &dir, 1_000_080);
+    assert_eq!(rep.code, 0, "{}", rep.text);
+}
+
+/// Two creates started together in two processes' stead (two threads, one
+/// store): one is sent, the other finds the first's journal entry and refuses.
+#[test]
+fn two_racing_creates_make_one_issue() {
+    let dir = tdir("dup-race");
+    // A store that exists, as it does for any real run.
+    drop(crate::memory::MemoryStore::open(&dir.join("memory.sqlite")).unwrap());
+    let sent = std::sync::atomic::AtomicUsize::new(0);
+    let codes = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..2 {
+            sc.spawn(|| {
+                let s = create_cfg();
+                let t = Script { delay_ms: 300, ..Script::new(vec![issue_created()]) };
+                let sleep = |_: Duration| {};
+                let (db, store) = (dir.join("atlas.db"), dir.join("memory.sqlite"));
+                let ctx = Ctx { settings: Some(&s), db: &db, lean: None, store: &store, env: &env };
+                let rep = run(&ctx, &s, &Env { t: &t, sleep: &sleep, now_s: 1_000_000, body: crate::trackers::adf::BUILDER }, &applied(create("raced")));
+                sent.fetch_add(writes(&t).len(), std::sync::atomic::Ordering::SeqCst);
+                codes.lock().unwrap().push((rep.code, rep.text));
+            });
+        }
+    });
+    let mut codes = codes.into_inner().unwrap();
+    codes.sort();
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1, "one POST: {codes:?}");
+    assert!(codes[0].0 == 0 && codes[1].0 == 2 && codes[1].1.contains("the same issue was created"), "{codes:?}");
+}
+
+/// A store the duplicate check cannot read does not turn the check off: the
+/// write is refused, and `--again` sends it.
+#[test]
+fn an_unreadable_store_refuses_a_write_it_cannot_check() {
+    let dir = tdir("dup-unreadable");
+    let store = dir.join("memory.sqlite");
+    drop(crate::memory::MemoryStore::open(&store).unwrap());
+    // Opens, but its journal cannot be read.
+    crate::db::Connection::open(&store).unwrap().execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE versions;").unwrap();
+    let s = create_cfg();
+    let t = Script::new(vec![issue_created()]);
+    let sleep = |_: Duration| {};
+    let db = dir.join("atlas.db");
+    let ctx = Ctx { settings: Some(&s), db: &db, lean: None, store: &store, env: &env };
+    let rep = run(&ctx, &s, &Env { t: &t, sleep: &sleep, now_s: 1_000_000, body: crate::trackers::adf::BUILDER }, &applied(create("unchecked")));
+    assert!(rep.code == 2 && rep.text.contains("could not check for a duplicate") && rep.text.contains("--again"), "{rep:?}");
+    assert!(writes(&t).is_empty(), "nothing sent");
+}
+
+#[test]
+fn create_refuses_sprint_none() {
+    let dir = tdir("sprint-none");
+    let a = WriteArgs { sprint: Some("none".into()), ..applied(create("s")) };
+    let (rep, t, _) = exec_at(&create_cfg(), &a, vec![issue_created()], &dir, 1_000_000);
+    assert!(rep.code == 2 && rep.text.contains("--sprint none"), "{}", rep.text);
+    assert!(writes(&t).is_empty());
+}
+
+// ---- the body builder is named, and markup a plain builder drops is warned (#457) ----
+
+const MARKED: &str = "**bold** and `code`\n- item";
+
+#[test]
+fn a_comment_dry_run_names_the_rich_builder_and_renders_the_markup() {
+    let (rep, t, _) = exec(&cloud(), &comment(MARKED), vec![issue()], "body-rich");
+    assert_eq!(rep.code, 0, "{rep:?}");
+    assert!(writes(&t).is_empty());
+    assert!(rep.text.contains("\nbody: adf-rich\n"), "{}", rep.text);
+    assert!(!rep.text.contains("warning:"), "{}", rep.text);
+    for node in [r#"{"type":"strong"}"#, r#"{"type":"code"}"#, r#""type":"bulletList""#] {
+        assert!(rep.text.contains(node), "{node} missing: {}", rep.text);
+    }
+}
+
+#[test]
+fn a_plain_build_says_the_markup_will_post_literally() {
+    let dir = tdir("body-plain");
+    let plain = crate::trackers::adf::Builder::Plain;
+    let (rep, t, _) = exec_built(&cloud(), &comment(MARKED), vec![issue()], &dir, 1_000_000, plain);
+    assert_eq!(rep.code, 0, "{rep:?}");
+    assert!(writes(&t).is_empty());
+    assert!(rep.text.contains("\nbody: adf-plain\n"), "{}", rep.text);
+    assert!(
+        rep.text.contains("warning: adf-plain posts this markup literally: **bold**, `code`, - lists; a build with adf-rich renders it"),
+        "{}",
+        rep.text
+    );
+    assert!(!rep.text.contains("bulletList") && !rep.text.contains(r#"{"type":"strong"}"#), "{}", rep.text);
+    // Plain text has nothing to warn about.
+    let (rep, _, _) = exec_built(&cloud(), &comment("just words"), vec![issue()], &dir, 1_000_000, plain);
+    assert!(rep.text.contains("\nbody: adf-plain\n") && !rep.text.contains("warning:"), "{}", rep.text);
+}
+
+#[test]
+fn a_create_dry_run_names_its_description_builder() {
+    let w = WriteArgs { body: Some(MARKED.into()), ..create("s") };
+    let dir = tdir("body-create");
+    let (rep, _, _) = exec_built(&create_cfg(), &w, vec![], &dir, 1_000_000, crate::trackers::adf::Builder::Plain);
+    assert_eq!(rep.code, 0, "{rep:?}");
+    assert!(rep.text.contains("\nbody: adf-plain\nwarning: adf-plain posts this markup literally"), "{}", rep.text);
+    let (rep, _, _) = exec_at(&create_cfg(), &create("no description"), vec![], &dir, 1_000_000);
+    assert!(!rep.text.contains("body: adf"), "{}", rep.text);
+}
+
+#[test]
+fn data_center_names_its_text_body() {
+    let (rep, _, _) = exec(&dc(), &comment(MARKED), vec![issue()], "body-dc");
+    assert!(rep.text.contains("\nbody: text (Data Center takes it as it is)\n") && !rep.text.contains("warning:"), "{}", rep.text);
+}
+
+#[test]
+fn check_says_whether_rich_bodies_are_supported() {
+    use crate::trackers::adf::Builder;
+    use crate::trackers::write::body_line;
+    assert!(body_line(&cloud(), Builder::Rich).starts_with("jira body: adf-rich (rich bodies supported"));
+    assert!(body_line(&cloud(), Builder::Plain).starts_with("jira body: adf-plain (rich bodies not supported: markup posts literally"));
+    assert!(body_line(&dc(), Builder::Rich).starts_with("jira body: text"));
+}
+
+#[test]
+fn markup_is_found_by_kind_and_plain_text_has_none() {
+    use crate::trackers::adf::markup;
+    assert_eq!(markup(MARKED), vec!["**bold**", "`code`", "- lists"]);
+    assert_eq!(markup("see https://e.com and @[1|Bob]\n* x"), vec!["- lists", "links", "mentions"]);
+    for t in ["just words", "a*b, 5 * 3, a -b, `", "** not bold", "email@x.io [x|y]"] {
+        assert!(markup(t).is_empty(), "{t}: {:?}", markup(t));
+    }
+}
+
+// ---- #458 follow-ups ----
+
+/// The same race on a fresh path: no store file exists when both start, so
+/// the lock must not depend on one.
+#[test]
+fn two_racing_creates_on_a_fresh_store_make_one_issue() {
+    let dir = tdir("dup-race-fresh");
+    let sent = std::sync::atomic::AtomicUsize::new(0);
+    let codes = std::sync::Mutex::new(Vec::new());
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|sc| {
+        for _ in 0..2 {
+            sc.spawn(|| {
+                let s = create_cfg();
+                let t = Script { delay_ms: 300, ..Script::new(vec![issue_created()]) };
+                let sleep = |_: Duration| {};
+                let (db, store) = (dir.join("atlas.db"), dir.join("memory.sqlite"));
+                let ctx = Ctx { settings: Some(&s), db: &db, lean: None, store: &store, env: &env };
+                gate.wait();
+                let rep = run(&ctx, &s, &Env { t: &t, sleep: &sleep, now_s: 1_000_000, body: crate::trackers::adf::BUILDER }, &applied(create("fresh")));
+                sent.fetch_add(writes(&t).len(), std::sync::atomic::Ordering::SeqCst);
+                codes.lock().unwrap().push((rep.code, rep.text));
+            });
+        }
+    });
+    let codes = codes.into_inner().unwrap();
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1, "one POST: {codes:?}");
+}
+
+/// A dry run whose duplicate check could not be made still shows the request,
+/// and says the check was skipped.
+#[test]
+fn a_dry_run_notes_a_duplicate_check_it_could_not_make() {
+    let dir = tdir("dup-dry-unreadable");
+    let store = dir.join("memory.sqlite");
+    drop(crate::memory::MemoryStore::open(&store).unwrap());
+    crate::db::Connection::open(&store).unwrap().execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE versions;").unwrap();
+    let s = create_cfg();
+    let t = Script::new(vec![issue_created()]);
+    let sleep = |_: Duration| {};
+    let db = dir.join("atlas.db");
+    let ctx = Ctx { settings: Some(&s), db: &db, lean: None, store: &store, env: &env };
+    let rep = run(&ctx, &s, &Env { t: &t, sleep: &sleep, now_s: 1_000_000, body: crate::trackers::adf::BUILDER }, &create("dry"));
+    assert_eq!(rep.code, 0, "{rep:?}");
+    assert!(rep.text.contains("duplicate check skipped"), "{}", rep.text);
+    assert!(writes(&t).is_empty());
 }

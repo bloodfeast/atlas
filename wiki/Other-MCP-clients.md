@@ -24,7 +24,15 @@ get `full` (today's surface, hooks do the steering); Claude Desktop, Zed and any
 model to memory, `journal` needs no lane (it files to `inbox:<client>`), and the project card comes with a
 conversation's first answer where atlas can tell conversations apart (a Codex session, a Claude Code process).
 Claude Desktop and Zed send no conversation key, so every answer ends with a one-line pointer to a no-argument
-`recall` instead. `recall` with no arguments answers the project card in every profile. Override with
+`recall` instead. Where atlas can tell conversations apart but no hook runs (a client forced to `pull`, or one that
+sends a Codex-style `_meta` session id), a read answer can also end with up to 150 tokens of related records, once each
+per conversation and at most 1,500 tokens per conversation by default (`pull.footer_session_tokens`), found from the call's own text arguments.
+That footer is off by default: the pull-arm memory eval found it changed no answer and saved no follow-up for about
+1,429 tokens per 100 conversations, and it waits on a harder question set to show payback. `pull.footer` = `on`
+turns it on; `auto` turns it on until the first hook event arrives, then off for the server process's life. Its budget and the records it
+has pointed at are kept by the server process too: a restart starts them afresh. Claude Desktop and Zed get the pointer line and no
+footer, and Claude Code and Codex, being `full`, get neither. `recall` with no arguments answers the project card in
+every profile. Override with
 `atlas --profile full|pull`, `ATLAS_PROFILE` or `profiles.by_client`; see the "Server profiles" section of
 [[Configuration reference]].
 

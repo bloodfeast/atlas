@@ -14,6 +14,7 @@ fn env(n: &str) -> Option<String> {
         "E" => Some("e@example.com".into()),
         "T" => Some("jira-SENTINEL-token".into()),
         "CT" => Some("conf-SENTINEL-token".into()),
+        "P" => Some("pat-SENTINEL-token".into()),
         _ => None,
     }
 }
@@ -252,4 +253,178 @@ fn a_read_prints_its_hint_in_the_given_form() {
     let last = recall.trim_end().lines().last().unwrap();
     assert!(last.starts_with("recall h:") && last.contains(" lines=A-B | grep=RE"), "{recall}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn extra(s: &Settings, t: &Script, word: &str, args: &[&str]) -> (Result<std::process::ExitCode, String>, String) {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut out = Vec::new();
+    let r = super::api::issue_extra_with(s, &unused_ctx(s, &env), &mut out, word, &args, t);
+    (r, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn comments_are_every_page_as_text_with_mentions_and_list_items() {
+    let s = settings("https://c.example.atlassian.net", true);
+    let t = Script::new(vec![Ok(ok(&fixture("jira-comments-1.json"))), Ok(ok(&fixture("jira-comments-2.json")))]);
+    let (r, o) = extra(&s, &t, "comments", &["PROJ-12"]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(
+        o,
+        "--- 900001 Ada Example 2026-11-30T09:12\ncc @Bob Sample done\n\n- one\n- two\n--- 900002 Bob Sample 2026-11-30T10:00\nline one\nline two\n--- 900003 Ada Example 2026-11-30T11:30\nsee `x()`\n"
+    );
+    let seen = t.seen.borrow();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].1.ends_with("/rest/api/3/issue/PROJ-12/comment?startAt=0&maxResults=100&orderBy=created"), "{}", seen[0].1);
+    assert!(seen[1].1.ends_with("/rest/api/3/issue/PROJ-12/comment?startAt=2&maxResults=100&orderBy=created"), "{}", seen[1].1);
+    assert!(seen.iter().all(|x| x.0 == "GET"));
+    // A malformed key sends nothing.
+    let t = Script::new(vec![]);
+    assert!(extra(&s, &t, "comments", &["PROJ 12"]).0.is_err());
+    assert!(t.seen.borrow().is_empty());
+}
+
+#[test]
+fn attachments_list_and_save_only_safe_names_and_drop_the_credential_off_site() {
+    let s = settings("https://a.example.atlassian.net", true);
+    let list = r#"{"fields":{"attachment":[
+        {"id":"10001","filename":"mockup.png","mimeType":"image/png","size":4},
+        {"id":"10002","filename":"../escape.txt","mimeType":"text/plain","size":1},
+        {"id":"10003","filename":"a\\b.txt","mimeType":"text/plain","size":1}]}}"#;
+    // Listing only: one GET of the attachment field.
+    let t = Script::new(vec![Ok(ok(list))]);
+    let (r, o) = extra(&s, &t, "attachments", &["PROJ-780"]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(o, "10001\tmockup.png\timage/png\t4\n10002\t../escape.txt\ttext/plain\t1\n10003\ta\\b.txt\ttext/plain\t1\n");
+    assert!(t.seen.borrow()[0].1.ends_with("/rest/api/3/issue/PROJ-780?fields=attachment"));
+    // --out: the site redirects to its media store; the file lands in DIR, the
+    // names that would leave DIR are refused and never fetched, and the exit is a failure.
+    let dir = std::env::temp_dir().join(format!("atlas-trk-att-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let png = Response { status: 200, headers: vec![], body: vec![0x89, b'P', b'N', b'G'] };
+    let t = Script::new(vec![Ok(ok(list)), Ok(answer(303, &[("location", "https://media.example.com/file/abc?token=x")], "")), Ok(png)]);
+    let d = dir.display().to_string();
+    let (r, o) = extra(&s, &t, "attachments", &["PROJ-780", "--out", &d]);
+    assert_eq!(r, Ok(std::process::ExitCode::FAILURE), "{o}");
+    assert_eq!(std::fs::read(dir.join("mockup.png")).unwrap(), vec![0x89, b'P', b'N', b'G']);
+    assert!(o.contains(&format!("10001\tmockup.png\timage/png\t4\t-> {}", dir.join("mockup.png").display())), "{o}");
+    assert!(
+        o.contains("10002\t../escape.txt\ttext/plain\t1\tnot saved:") && o.contains("10003\ta\\b.txt\ttext/plain\t1\tnot saved:"),
+        "{o}"
+    );
+    assert!(!dir.parent().unwrap().join("escape.txt").exists());
+    let seen = t.seen.borrow();
+    assert_eq!(seen.len(), 3, "the refused names are never fetched");
+    assert!(seen[1].1.ends_with("/rest/api/3/attachment/content/10001") && seen[1].2, "the site gets the credential");
+    assert!(seen[2].1.starts_with("https://media.example.com/") && !seen[2].2, "the media store does not");
+    for bad in ["", ".", "..", "a/b", "a\\b", "x..y", "nul\0"] {
+        assert!(!super::api::safe_file_name(bad), "{bad:?}");
+    }
+    assert!(super::api::safe_file_name("Screen Shot 2026-11-30 at 9.12.44 AM.png"));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Data Center: the file's path names it.
+    let dc = settings("https://jira.example.com", false);
+    let t = Script::new(vec![
+        Ok(ok(r#"{"fields":{"attachment":[{"id":"7","filename":"a b.png","mimeType":"image/png","size":1}]}}"#)),
+        Ok(ok("x")),
+    ]);
+    let dir2 = std::env::temp_dir().join(format!("atlas-trk-att-dc-{}", std::process::id()));
+    let (r, _) = extra(&dc, &t, "attachments", &["PROJ-1", "--out", &dir2.display().to_string()]);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(t.seen.borrow()[1].1.ends_with("/secure/attachment/7/a%20b.png"), "{}", t.seen.borrow()[1].1);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn a_signed_redirect_s_query_stays_out_of_the_debug_lines() {
+    let s = settings("https://a.example.atlassian.net", true);
+    let redirect = answer(303, &[("location", "https://media.example.com/file/abc?token=SIGNED-SENTINEL")], "");
+    let t = Script::new(vec![Ok(redirect), Ok(ok("x"))]);
+    let sl = |_: std::time::Duration| {};
+    let mut c = Client::new(&s, Credential::resolve(&s.auth, &env).unwrap(), &t, &sl);
+    c.debug = true;
+    c.attachment("10001", "a.png").unwrap();
+    let log = c.debug_log.borrow().join("\n");
+    assert!(log.contains("> GET https://media.example.com/file/abc\n"), "{log}");
+    assert!(!log.contains("SIGNED-SENTINEL"), "{log}");
+    // On the site the query is kept: it holds no secret, and a JQL read needs it to debug.
+    assert!(log.contains("> GET https://a.example.atlassian.net/rest/api/3/attachment/content/10001"), "{log}");
+}
+
+/// A file link, or `false` where this process may not make one (Windows
+/// without developer mode or the privilege).
+fn link_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    let r = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let r = std::os::windows::fs::symlink_file(target, link);
+    #[cfg(not(any(unix, windows)))]
+    let r: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
+    r.is_ok()
+}
+
+#[test]
+fn a_symlink_already_at_the_name_is_replaced_not_followed() {
+    let s = settings("https://a.example.atlassian.net", true);
+    let root = std::env::temp_dir().join(format!("atlas-trk-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let outside = root.join("precious.txt");
+    std::fs::write(&outside, "keep me").unwrap();
+    if !link_file(&outside, &dir.join("mockup.png")) {
+        eprintln!("SKIPPED a_symlink_already_at_the_name_is_replaced_not_followed: this process cannot make a file link");
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    let list = r#"{"fields":{"attachment":[{"id":"10001","filename":"mockup.png","mimeType":"image/png","size":3}]}}"#;
+    let t = Script::new(vec![Ok(ok(list)), Ok(ok("PNG"))]);
+    let (r, o) = extra(&s, &t, "attachments", &["PROJ-780", "--out", &dir.display().to_string()]);
+    assert!(r.is_ok(), "{r:?} {o}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+    let meta = std::fs::symlink_metadata(dir.join("mockup.png")).unwrap();
+    assert!(meta.file_type().is_file(), "the link was replaced by the file");
+    assert_eq!(std::fs::read(dir.join("mockup.png")).unwrap(), b"PNG");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no part file left behind");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_names_that_windows_would_redirect_or_reserve_are_refused() {
+    for bad in [
+        "C:x", "notes:v2.txt", "NUL.txt", "con", "Con.tar.gz", "COM1", "lpt9.log", "AUX ", "a.", "a ", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b",
+        "x\u{1b}[31m",
+    ] {
+        assert!(!super::api::safe_file_name(bad), "{bad:?}");
+    }
+    for good in ["com10.txt", "console.log", "nul_x", "a.b", "report (1).pdf"] {
+        assert!(super::api::safe_file_name(good), "{good:?}");
+    }
+}
+
+#[test]
+fn a_second_attachment_with_the_same_name_keeps_both_files_and_printed_text_loses_escapes() {
+    let s = settings("https://a.example.atlassian.net", true);
+    let list = r#"{"fields":{"attachment":[
+        {"id":"10001","filename":"image.png","mimeType":"image/png","size":1},
+        {"id":"10002","filename":"IMAGE.png","mimeType":"image/png","size":1},
+        {"id":"10003","filename":"x\u001b[31m.png","mimeType":"image/png","size":1}]}}"#;
+    let t = Script::new(vec![
+        Ok(ok(list)),
+        Ok(answer(200, &[], "one")),
+        Ok(answer(200, &[], "two")),
+    ]);
+    let dir = std::env::temp_dir().join(format!("atlas-trk-dup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (r, o) = extra(&s, &t, "attachments", &["PROJ-1", "--out", &dir.display().to_string()]);
+    assert_eq!(r, Ok(std::process::ExitCode::FAILURE), "{o}");
+    assert_eq!(std::fs::read(dir.join("image.png")).unwrap(), b"one");
+    assert_eq!(std::fs::read(dir.join("10002-IMAGE.png")).unwrap(), b"two", "{o}");
+    assert!(!o.contains('\u{1b}'), "{o:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    // Comment text and author names lose terminal escapes, keep newlines.
+    let c = r#"{"total":1,"comments":[{"id":"1","author":{"displayName":"A\u001b[2Jda"},"created":"2026-11-30T09:12:44.123-0600","body":"hi\u001b]0;x\u0007\nthere"}]}"#;
+    let t = Script::new(vec![Ok(ok(c))]);
+    let (r, o) = extra(&s, &t, "comments", &["PROJ-1"]);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(!o.contains('\u{1b}') && !o.contains('\u{7}') && o.contains("hi") && o.contains("\nthere"), "{o:?}");
 }

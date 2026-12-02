@@ -55,6 +55,21 @@ pub struct JudgeSettings {
     /// launches, one is the explore launch (default
     /// [`crate::judge_enforce::EXPLORE_EVERY`], at least 2).
     pub explore_every: Option<usize>,
+    /// `orchestrate.judge.explore_every_by_score`: a score's own explore
+    /// cadence for its first `launches` routed launches.
+    pub explore_every_by_score: std::collections::BTreeMap<usize, ScoreCadence>,
+}
+
+/// One score's explore cadence (`orchestrate.judge.explore_every_by_score`):
+/// every `every` routed launches at the score is the explore launch, until
+/// `launches` routed launches at that score have run; then `explore_every`
+/// applies again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoreCadence {
+    /// One explore launch every this-many routed launches at the score (at least 2).
+    pub every: usize,
+    /// How many routed launches at the score the cadence covers (at least 1).
+    pub launches: usize,
 }
 
 impl JudgeSettings {

@@ -73,7 +73,7 @@ Keep it lean. A brief is a work order, not a copy of the rulebook.
    line: the brief rule and the enforced judge hold a launch that is a builder by its `Kind:` line, its agent
    type or a worktree, never one that is a builder only by the default kind. In enforced mode an explore launch
    names its pair: `Judge: explore <model>/<effort>` (any valid pair but the pick, up, down or sideways, when
-   due; one every `orchestrate.judge.explore_every` routed launches, default 5). A fix-round climb after a
+   due; one every `orchestrate.judge.explore_every` routed launches, default 5; a score may have its own cadence for a while, `explore_every_by_score`). A fix-round climb after a
    failed run says `Judge: climb <model>/<effort>`: allowed only at exactly one rung above the lane's last dogfood
    row on the ladder haiku/medium < sonnet/medium < sonnet/high < opus/medium < opus/high < fable/medium <
    fable/high (after a failed explore below the pick, or a failed continue of one: back at the pick, at most

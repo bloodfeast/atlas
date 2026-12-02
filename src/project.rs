@@ -382,6 +382,121 @@ pub fn is_repo(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
+/// A checkout of a git repository, as [`checkout`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkout {
+    /// The checkout's top folder (the one holding `.git`), canonical.
+    pub top: PathBuf,
+    /// The repository's common git folder, as a [`path_key`]: one value for
+    /// every worktree of one repository.
+    pub common: String,
+}
+
+/// The checkout holding a folder: the nearest folder at or above it that
+/// holds `.git`, with its repository's common git folder. Read from git's
+/// own files; git is never run.
+///
+/// - A `.git` folder is the common folder.
+/// - A `.git` file names a git folder (`gitdir:`). When that folder holds
+///   `commondir`, the checkout is a linked worktree and `commondir` names the
+///   common folder, provided the folder's `gitdir` names this `.git` file
+///   back: `None` otherwise (a worktree moved by hand, until `git worktree
+///   repair`). Without `commondir` the named folder is the common one (a
+///   `--separate-git-dir` checkout, or a submodule: its own repository).
+///
+/// A relative link is resolved against the folder holding it, and links are
+/// compared as [`path_key`]s.
+pub fn checkout(dir: &Path) -> Option<Checkout> {
+    let dir = crate::paths::canonical(dir);
+    let top = dir.ancestors().find(|a| a.join(".git").exists())?.to_path_buf();
+    let gd = git_dir(&top)?;
+    let common = match std::fs::read_to_string(gd.join("commondir")) {
+        Ok(c) => {
+            let dot = top.join(".git");
+            if dot.is_file() {
+                let back = std::fs::read_to_string(gd.join("gitdir")).ok()?;
+                if path_key(&absolute(&gd, Path::new(back.trim()))) != path_key(&dot) {
+                    return None;
+                }
+            }
+            absolute(&gd, Path::new(c.trim()))
+        }
+        Err(_) => gd,
+    };
+    Some(Checkout { top, common: path_key(&common) })
+}
+
+thread_local! {
+    static CHECKOUT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`checkout_cached`] read git's files (a miss) on this thread, for tests.
+pub fn checkout_reads() -> usize {
+    CHECKOUT_READS.with(|c| c.get())
+}
+
+/// What a cached answer of [`checkout_cached`] was read from: each `.git`
+/// from the folder up to the checkout's top, and the git folder's `commondir`
+/// and `gitdir`, with their modification time, size and (for a small file)
+/// a hash of its content, so a same-size rewrite within one time tick still
+/// shows (`None`: absent).
+type Stamp = (PathBuf, Option<(std::time::SystemTime, u64, u64)>);
+
+/// Files up to this size are hashed into their stamp: gitfiles and `commondir`.
+const STAMP_HASH_MAX: u64 = 4096;
+
+fn stamp_of(p: &Path) -> Stamp {
+    let meta = std::fs::metadata(p).ok().and_then(|m| {
+        let hash = if m.is_file() && m.len() <= STAMP_HASH_MAX {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::fs::read(p).ok()?.hash(&mut h);
+            h.finish()
+        } else {
+            0
+        };
+        Some((m.modified().ok()?, m.len(), hash))
+    });
+    (p.to_path_buf(), meta)
+}
+
+type CheckoutCache = std::sync::Mutex<std::collections::HashMap<PathBuf, (Vec<Stamp>, Checkout)>>;
+
+fn checkout_cache() -> &'static CheckoutCache {
+    static C: std::sync::OnceLock<CheckoutCache> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// [`checkout`] for a folder asked about again and again (the hooks' reads of
+/// a file no index row covers): the answer is kept per folder and served
+/// while every stamp it rests on is unchanged, a few `stat` calls instead of
+/// the walk up and the reads of git's files. A `.git` that appears, goes or
+/// changes is read again. Only a found checkout is kept.
+pub fn checkout_cached(dir: &Path) -> Option<Checkout> {
+    let key = crate::paths::canonical(dir);
+    if let Ok(m) = checkout_cache().lock() {
+        if let Some((stamps, ck)) = m.get(&key) {
+            if stamps.iter().all(|s| stamp_of(&s.0) == *s) {
+                return Some(ck.clone());
+            }
+        }
+    }
+    CHECKOUT_READS.with(|c| c.set(c.get() + 1));
+    let ck = checkout(&key)?;
+    let mut stamps: Vec<Stamp> = key.ancestors().take_while(|a| a.starts_with(&ck.top)).map(|a| stamp_of(&a.join(".git"))).collect();
+    if let Some(gd) = git_dir(&ck.top) {
+        stamps.push(stamp_of(&gd.join("commondir")));
+        stamps.push(stamp_of(&gd.join("gitdir")));
+    }
+    if let Ok(mut m) = checkout_cache().lock() {
+        if m.len() >= 512 {
+            m.clear();
+        }
+        m.insert(key, (stamps, ck.clone()));
+    }
+    Some(ck)
+}
+
 /// A repository's remote URL as `.git/config` states it (`origin`, else the
 /// first remote), read from the file: git is never run and nothing is
 /// fetched. A worktree's `.git` file is followed to the shared config.

@@ -18,7 +18,7 @@
 //! cargo xtask linux-test [--debug] [--no-clippy] [--no-cache] [--cpus N] [--image IMAGE] [--no-default-features] [--features LIST] [-- TEST_ARGS...]
 //! cargo xtask linux-test --clean [--all]
 //! cargo xtask coverage [--debug] [--html] [--no-run] [-- TEST_ARGS...]
-//! cargo xtask memory-eval --config CONFIG --questions FILE [--project NAME] [--cwd DIR] [--fresh-from DIR] [--floor F ...] [--offtopic FILE] [--starts DIR] [--rows] [--show QID ...]
+//! cargo xtask memory-eval --config CONFIG --questions FILE [--project NAME] [--cwd DIR] [--fresh-from DIR] [--floor F ...] [--offtopic FILE] [--starts DIR] [--pull] [--rows] [--show QID ...]
 //! cargo xtask memory-tree-check --config CONFIG [--dir DIR]
 //! cargo xtask digest-eval --cases FILE [--rows] [--show ID ...] [--gate ROWS]
 //! cargo xtask report-eval --cases FILE [--rows] [--show ID ...] [--gate ROWS] [--budget BYTES]
@@ -98,6 +98,7 @@ mod leak;
 mod hidden;
 mod linux_test;
 mod memory_eval;
+mod pull_eval;
 mod rules_eval;
 mod memory_tree;
 mod pack_embedder;
@@ -145,7 +146,7 @@ const USAGE: &str = "usage: cargo xtask calibrate-baseline --config CONFIG --tra
        cargo xtask linux-test [--debug] [--no-clippy] [--no-cache] [--cpus N] [--image IMAGE] [--no-default-features] [--features LIST] [-- TEST_ARGS...]
        cargo xtask linux-test --clean [--all]
        cargo xtask coverage [--debug] [--html] [--no-run] [-- TEST_ARGS...]
-       cargo xtask memory-eval --config CONFIG --questions FILE [--project NAME] [--cwd DIR] [--fresh-from DIR] [--floor F ...] [--offtopic FILE] [--starts DIR] [--rows] [--show QID ...]
+       cargo xtask memory-eval --config CONFIG --questions FILE [--project NAME] [--cwd DIR] [--fresh-from DIR] [--floor F ...] [--offtopic FILE] [--starts DIR] [--pull] [--rows] [--show QID ...]
        cargo xtask rules-eval --config CONFIG --holds FILE [--project NAME] [--cwd DIR] [--rows] [--dump DIR]
        cargo xtask memory-tree-check --config CONFIG [--dir DIR]
        cargo xtask digest-eval --cases FILE [--rows] [--show ID ...] [--gate ROWS]
@@ -314,7 +315,7 @@ fn rules_eval(args: Vec<String>) -> Result<(), String> {
 }
 
 fn memory_eval(args: Vec<String>) -> Result<(), String> {
-    let mut o = memory_eval::Opts { config: PathBuf::new(), questions: PathBuf::new(), fresh_from: None, floors: Vec::new(), rows: false, show: Vec::new(), project: None, cwd: None, offtopic: None, starts: None };
+    let mut o = memory_eval::Opts { config: PathBuf::new(), questions: PathBuf::new(), fresh_from: None, floors: Vec::new(), rows: false, show: Vec::new(), project: None, cwd: None, offtopic: None, starts: None, pull: false };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -334,6 +335,7 @@ fn memory_eval(args: Vec<String>) -> Result<(), String> {
             "--floor" => o.floors.push(val()?.parse().map_err(|e| format!("--floor: {e}"))?),
             "--offtopic" => o.offtopic = Some(PathBuf::from(val()?)),
             "--starts" => o.starts = Some(PathBuf::from(val()?)),
+            "--pull" => o.pull = true,
             "--rows" => o.rows = true,
             "--show" => o.show.push(val()?),
             _ => return Err(USAGE.into()),

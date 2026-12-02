@@ -197,6 +197,17 @@ impl Handles {
         let conn = crate::store::open_raw(db)?;
         crate::hook_budget::bound_within::<10>(&conn)?;
         conn.execute_batch(crate::store::HANDLES_SCHEMA)?;
+        // The index database is WAL with synchronous=NORMAL everywhere else
+        // ([`crate::store::Store::open`]): a handle is a cache row beside an
+        // unsynced blob, so a commit that waits for the disk buys nothing.
+        // In the default journal mode and FULL, each put cost 3 or 4 syncs:
+        // a 120-file PR digest took 30 s on a loaded Linux disk and the
+        // test of it stalled the gate (#352). WAL is set first so a store
+        // not yet opened by a server gets the same mode (a failure, such
+        // as another process switching it at once, leaves the mode as it
+        // is).
+        let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+        conn.execute_batch("PRAGMA synchronous=NORMAL")?;
         let dir = db.parent().unwrap_or(Path::new(".")).join("handles");
         Ok(Handles { conn, dir, cfg })
     }

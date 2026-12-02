@@ -181,6 +181,9 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `orchestrate.judge.classifier.weights_sha256`
 - `orchestrate.judge.enabled`
 - `orchestrate.judge.explore_every`
+- `orchestrate.judge.explore_every_by_score`
+- `orchestrate.judge.explore_every_by_score..every`
+- `orchestrate.judge.explore_every_by_score..launches`
 - `orchestrate.judge.log`
 - `orchestrate.judge.mode`
 - `orchestrate.judge.require_brief`
@@ -278,6 +281,9 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `projects[].vaults`
 - `projects[].wikilinks`
 - `projects_dir`
+- `pull`
+- `pull.footer`
+- `pull.footer_session_tokens`
 - `recall`
 - `recall.budget_tokens`
 - `recall.cos_alone`

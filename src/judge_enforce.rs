@@ -74,6 +74,7 @@
 //! confirmed of those raised); a research agent's is
 //! `{"answer": "used" | "redone"}`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::json::{self, Value};
@@ -352,25 +353,47 @@ pub fn seed(log: &str) -> usize {
     since
 }
 
+/// One score's counters under `orchestrate.judge.explore_every_by_score`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScoreCount {
+    /// Routed launches at the score since its last explore launch.
+    pub since: usize,
+    /// Routed launches at the score the cadence has counted (explore launches included).
+    pub routed: usize,
+}
+
 /// The explore counter, persisted beside the memory store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counter {
     path: PathBuf,
-    /// Routed builder launches since the last explore launch.
+    /// Routed builder launches since the last explore launch (a launch
+    /// under a score cadence moves its score's counters instead).
     pub since: usize,
+    /// Per-score counters, for the scores that have run under a cadence.
+    pub scores: BTreeMap<usize, ScoreCount>,
 }
 
 impl Counter {
     /// The counter file beside `store`, read; a missing file is seeded
-    /// from the dogfood `log` (none or unreadable: zero).
+    /// from the dogfood `log` (none or unreadable: zero). Score counters
+    /// are only in the file: absent, they start at zero.
     pub fn open(store: &Path, log: Option<&Path>) -> Counter {
         let path = store.parent().map_or_else(|| PathBuf::from("judge-explore.json"), |d| d.join("judge-explore.json"));
-        let read = std::fs::read_to_string(&path).ok().and_then(|t| json::parse(&t).ok()).and_then(|v| v["since_explore"].as_u64());
+        let file = std::fs::read_to_string(&path).ok().and_then(|t| json::parse(&t).ok());
+        let read = file.as_ref().and_then(|v| v["since_explore"].as_u64());
         let since = match read {
             Some(n) => n as usize,
             None => log.and_then(|l| std::fs::read_to_string(l).ok()).map_or(0, |t| seed(&t)),
         };
-        Counter { path, since }
+        let mut scores = BTreeMap::new();
+        if let Some(m) = file.as_ref().and_then(|v| v["by_score"].as_object()) {
+            for (k, v) in m.iter() {
+                if let Ok(s) = k.parse::<usize>() {
+                    scores.insert(s, ScoreCount { since: v["since"].as_u64().unwrap_or(0) as usize, routed: v["routed"].as_u64().unwrap_or(0) as usize });
+                }
+            }
+        }
+        Counter { path, since, scores }
     }
 
     /// Counts one admitted launch and writes the file.
@@ -378,9 +401,21 @@ impl Counter {
         if a.brandon_named || a.speculative || a.climb || a.continued.is_some() {
             return;
         }
-        self.since = if a.explore { 0 } else { self.since + 1 };
-        let body = json::object(32, |w| {
+        match a.score_cadence {
+            Some(score) => {
+                let c = self.scores.entry(score).or_default();
+                c.since = if a.explore { 0 } else { c.since + 1 };
+                c.routed += 1;
+            }
+            None => self.since = if a.explore { 0 } else { self.since + 1 },
+        }
+        let by_score: BTreeMap<String, BTreeMap<&str, usize>> =
+            self.scores.iter().map(|(s, c)| (s.to_string(), BTreeMap::from([("since", c.since), ("routed", c.routed)]))).collect();
+        let body = json::object(64, |w| {
             w.field("since_explore", &self.since);
+            if !by_score.is_empty() {
+                w.field("by_score", &by_score);
+            }
         });
         if let Err(e) = std::fs::write(&self.path, body) {
             eprintln!("atlas judge explore counter {}: {e}", self.path.display());
@@ -408,6 +443,9 @@ pub struct Admit {
     pub continued: Option<Continued>,
     /// Why the classifier could not score, when it could not.
     pub unavailable: Option<String>,
+    /// The score whose `explore_every_by_score` cadence this launch ran under (counted
+    /// in that score's counters, not the default one).
+    pub score_cadence: Option<usize>,
     /// The context line for the launch.
     pub line: String,
 }
@@ -457,6 +495,9 @@ pub struct Ctx<'a> {
     pub since: usize,
     /// `orchestrate.judge.explore_every`.
     pub every: usize,
+    /// The per-score cadences with their counters, for the configured scores
+    /// (`orchestrate.judge.explore_every_by_score`).
+    pub by_score: BTreeMap<usize, (crate::taskjudge::ScoreCadence, ScoreCount)>,
     /// The lane's last dogfood row, or why it cannot be had ([`last_for`]);
     /// read for a climb or a continue only.
     pub last: Result<LastRow, String>,
@@ -497,6 +538,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             continued: None,
             unavailable,
             line,
+            score_cadence: None,
         });
     }
     if let Ask::Malformed(marker, text) = ask {
@@ -554,6 +596,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             continued: cont,
             unavailable,
             line,
+            score_cadence: None,
         });
     }
     // With no pick a continuation cannot be re-judged: it keeps the continued
@@ -586,6 +629,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             continued: Some(c.clone()),
             unavailable,
             line,
+            score_cadence: None,
         });
     }
     let Some(p) = pick else {
@@ -594,11 +638,23 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
     let want = (p.model.clone(), p.effort.clone());
     let head = format!("the pick is {} (demand score {}, {})", pair(&want), p.score, p.source);
     let below = rung_below(map, &want);
-    let is_due = due(ctx.since, ctx.every);
+    // A score with a cadence that has launches left uses its own counters;
+    // otherwise the default cadence and counter apply.
+    let own = ctx.by_score.get(&p.score).filter(|(c, n)| n.routed < c.launches);
+    let (since, every, applied) = match own {
+        Some((c, n)) => (n.since, c.every, Some(p.score)),
+        None => (ctx.since, ctx.every, None),
+    };
+    let is_due = due(since, every);
+    let cadence = match (own, ctx.by_score.get(&p.score)) {
+        (Some((c, n)), _) => format!(" [score {} cadence: every {}, {} of {} launches left]", p.score, c.every, c.launches - n.routed, c.launches),
+        (None, Some((c, _))) => format!(" [default cadence: every {}; the score {} cadence is spent after {} launches]", ctx.every, p.score, c.launches),
+        (None, None) => String::new(),
+    };
     let expl = if cont.is_some() {
         "a continuation is not an explore (the counter is unchanged)".to_string()
     } else {
-        explore_text(map, &want, ctx.since, ctx.every)
+        explore_text(map, &want, since, every) + &cadence
     };
     if let Ask::Climb(cm, ce, run) = ask {
         let c = (cm.clone(), ce.clone());
@@ -671,6 +727,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             continued: None,
             unavailable: None,
             line,
+            score_cadence: None,
         });
     }
     if let Ask::ExploreAt(xm, xe) = ask {
@@ -688,7 +745,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
         if !ok(&x) {
             return deny(format!("names {} but the launch asks {shown}{missing}: pass model {:?} and effort {:?}", pair(&x), x.0, x.1));
         }
-        let line = format!("atlas judge (enforced): explore launch at {} (named pair; {head}); counter reset.", pair(&x));
+        let line = format!("atlas judge (enforced): explore launch at {} (named pair; {head}); counter reset{cadence}.", pair(&x));
         return Ok(Admit {
             pick: Some(p),
             launched: shown,
@@ -699,13 +756,14 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             continued: None,
             unavailable: None,
             line,
+            score_cadence: applied,
         });
     }
     if *ask == Ask::Explore {
         return match (&below, is_due) {
             (Some(r), true) if ok(r) => {
-                let line = format!("atlas judge (enforced): explore launch at {} ({head}); counter reset.", pair(r));
-                Ok(Admit { pick: Some(p), launched: shown, explore: true, brandon_named: false, speculative: false, climb: false, continued: None, unavailable: None, line })
+                let line = format!("atlas judge (enforced): explore launch at {} ({head}); counter reset{cadence}.", pair(r));
+                Ok(Admit { pick: Some(p), launched: shown, explore: true, brandon_named: false, speculative: false, climb: false, continued: None, unavailable: None, line, score_cadence: applied })
             }
             (Some(r), true) => Err(format!("atlas judge (enforced): an explore launch runs at exactly {}, one rung below the pick, but the launch asks {shown}{missing}; {head}.", pair(r))),
             _ => Err(format!("atlas judge (enforced): `Judge: explore` but {expl}; {head}. Launch at {} without the explore line.", pair(&want))),
@@ -713,7 +771,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
     }
     // A continuation is never an explore: it neither waits for the cadence nor resets it.
     if let (Some(r), true, None) = (&below, is_due, &cont) {
-        return Err(format!("atlas judge (enforced): the explore launch is due: launch at {} with a `Judge: explore` line (the launch asks {shown}); {head}.", pair(r)));
+        return Err(format!("atlas judge (enforced): the explore launch is due: launch at {} with a `Judge: explore` line (the launch asks {shown}); {head}{cadence}.", pair(r)));
     }
     // A pick that is Brandon's call runs at the top ladder rung under it
     // unless he names it (TASK-JUDGE 0306).
@@ -758,6 +816,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
         continued: cont,
         unavailable: None,
         line,
+        score_cadence: applied,
     })
 }
 
@@ -833,7 +892,7 @@ pub fn decide_other(kind: &str, scored: Result<ClassPick, String>, ask: &Ask, mo
         Err(why) => (None, Some(why)),
     };
     let admit = |pick, unavailable, brandon_named, line| {
-        Ok(Admit { pick, launched: shown.clone(), explore: false, brandon_named, speculative: false, climb: false, continued: None, unavailable, line })
+        Ok(Admit { pick, launched: shown.clone(), explore: false, brandon_named, speculative: false, climb: false, continued: None, unavailable, line, score_cadence: None })
     };
     match ask {
         Ask::BrandonNamed(bm, be) => {

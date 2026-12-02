@@ -131,23 +131,30 @@ fn hostile_prompts_and_events() {
     }
     // The cost of each growing prompt against a part of it (the huge prompt
     // and a tenth, the binary one and a quarter), each event timed in turn
-    // in this run (the faster of two parts), so a load on the machine weighs
-    // on both. The huge prompt's bar is 2.5x its size ratio (linear;
-    // quadratic would be 100x). The binary prompt's bar is 1.25x its size
-    // ratio squared: SubagentStart on it grows faster than linear today
-    // (4x the prompt cost 8.5x, 3 s of 6 KB, unloaded), so this bar holds
-    // it to no worse than quadratic.
+    // in this run, so a load on the machine weighs on both, and each size
+    // the faster of two runs. Both bars are 2.5x the size ratio (linear;
+    // quadratic would be 100x and 16x).
+    //
+    // Each timed event has a session of its own, whose Agent launch of the
+    // same prompt comes first: a SubagentStart takes the oldest brief its
+    // session's launches left (#349), so in the session above it would be
+    // timing the brief of an earlier prompt (the 2.6 MB one, seconds of
+    // work), not its own.
     let tenth = "widget cache ".repeat(20_000);
     let quarter: String = binary.chars().take(binary.chars().count() / 4).collect();
-    for (part, whole, size, bar) in [(tenth.as_str(), big.as_str(), 10, 25), (&quarter, &binary, 4, 20)] {
+    let mut n = 0usize;
+    for (part, whole, size, bar) in [(tenth.as_str(), big.as_str(), 10, 25), (&quarter, &binary, 4, 10)] {
         for event in events {
             let mut time = |p: &str| {
+                n += 1;
+                let session = format!("s-adv-cost-{n}");
+                h.handle(&HookEvent { session_id: session.clone(), ..hook(p, "PreToolUse") });
                 let started = Instant::now();
-                h.handle(&hook(p, event));
+                h.handle(&HookEvent { session_id: session, ..hook(p, event) });
                 started.elapsed()
             };
             let a = time(part);
-            let large = time(whole);
+            let large = time(whole).min(time(whole));
             let small = a.min(time(part));
             assert!(
                 large < small * bar + Duration::from_millis(100),

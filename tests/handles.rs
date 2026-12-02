@@ -525,3 +525,17 @@ fn git_reads_are_routed_and_git_writes_keep_their_exit_status() {
         assert_eq!(r.pre_tool_use(&ev).unwrap(), None, "{mode}");
     }
 }
+
+/// #352: a handle store on a fresh index database commits without waiting
+/// for the disk (WAL, synchronous=NORMAL, as the store sets), so a PR digest
+/// of 120 files is not 400 syncs and the pr_digest route test does not stall
+/// a loaded gate.
+#[test]
+fn a_handle_store_opens_in_wal_with_normal_sync() {
+    let t = Temp::new("handles-wal");
+    let h = Handles::open(&t.path().join("index.sqlite"), HandleCfg::default()).unwrap();
+    let mode: String = h.conn().query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    let sync: i64 = h.conn().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    assert_eq!(sync, 1, "NORMAL");
+}

@@ -5,10 +5,11 @@ handles, errors, hook output or tool answers). The reads are digested at the sou
 is (see [[Handles and digests]]): you get a short digest, and the full response is kept as a handle for 7 days.
 
 The read client is read-only by construction: it sends `GET` and nothing else, to a fixed list of read endpoints (the
-JQL and CQL searches are `GET`s too). Four writes live in a separate module with their own endpoint list: a Jira
-comment, a transition, a field edit (assignee, labels, sprint) and a Confluence page update (see [Writes](#writes)).
-They are off until you give them a write token of their own and a per-project allow-list, and every one is a dry-run
-until `--apply`. Creating and deleting issues or pages stay with the Atlassian MCP connector.
+JQL and CQL searches are `GET`s too). Five writes live in a separate module with their own endpoint list: a Jira
+comment, a new Jira issue, a transition, a field edit (assignee, labels, sprint) and a Confluence page update (see
+[Writes](#writes)). They are off until you give them a write token of their own and a per-project allow-list, and
+every one is a dry-run until `--apply`. Deleting issues and creating or deleting pages stay with the Atlassian MCP
+connector.
 
 ## Setup
 
@@ -136,7 +137,7 @@ leaked write token reaches only what the scopes list. The write token is used fo
 
 | Write | Jira classic | Confluence granular |
 |---|---|---|
-| comment, transition, edit | `write:jira-work` and `read:jira-work` (to read the status, transitions and field list), `read:jira-user` (assignee `me` or a name) | |
+| comment, create, transition, edit | `write:jira-work` and `read:jira-work` (to read the status, transitions and field list), `read:jira-user` (assignee `me` or a name) | |
 | page update | | `read:page:confluence`, `write:page:confluence`, and `read:space:confluence` when the allow-list names a space by key rather than by id |
 
 Tick for Jira writes: `write:jira-work`, `read:jira-work`, `read:jira-user`. Tick for Confluence writes:
@@ -150,10 +151,11 @@ you list in `writes`.
 - A CQL search with the granular `read:content-details:confluence` alone may return hits without some fields.
 - The v2 page body (`body-format=storage`) is assumed covered by `read:page:confluence`.
 - The granular names are marked beta by Atlassian and have been renamed before.
-- The write calls (the ADF comment body, the transition and edit payloads, the v2 page PUT with `version.number`, a
-  sprint set through the field list) are built from the documented shapes and tested against fixtures and a local
-  socket server only; none has been run against a real site. Try the dry-run, then one `--apply` on a test issue and
-  page, and report what the site says.
+- The transition and edit payloads, the v2 page PUT with `version.number` and a sprint set on an edit are built from
+  the documented shapes and tested against fixtures and a local socket server only. Try the dry-run, then one
+  `--apply` on a test issue and page, and report what the site says. The comment body with its markup (a mention, a
+  strong mark, a bullet list) and the create (a parent, labels, the assignee and the sprint field as an int) were
+  checked on a Cloud site by a prototype sending the same payloads, which the site kept on read-back.
 - Whether the write scopes above are sufficient, and the exact granular names, are unconfirmed in the same way.
 
 ## Commands
@@ -162,12 +164,16 @@ you list in `writes`.
 atlas track check
 atlas track smoke [--issue KEY] [--page ID] [--jql QUERY] [--cql QUERY]
 atlas track issue KEY
+atlas track comments KEY
+atlas track attachments KEY [--out DIR]
 atlas track jql QUERY [--limit N] [--fields LIST|*all]
 atlas track page ID
 atlas track cql QUERY [--limit N]
 atlas track snapshot ITEM [--status S --assignee A --summary T [--category C]]
 atlas track snapshot --all [--older-than DUR]
 atlas track comment KEY (--body TEXT | --body-file F) [--again] [--apply] [--lane L]
+atlas track create PROJECT --summary S [--type T] [--parent KEY] [--labels a,b] [--sprint ID]
+                 [--assignee me|none|ACCOUNT_ID|QUERY] [--body TEXT | --body-file F] [--again] [--apply] [--lane L]
 atlas track transition KEY --to NAME|ID [--apply] [--lane L]
 atlas track edit KEY [--assignee me|none|ACCOUNT_ID|QUERY] [--labels-add a,b] [--labels-remove c]
                  [--sprint ID|none] [--apply] [--lane L]
@@ -196,6 +202,16 @@ atlas queue plan --from-jql QUERY [--kind K] [--priority P] [--uses LIST] [--aft
   fields that are set. A JQL search is one row per issue; a Confluence page is its metadata and the body as markdown
   with a heading outline (line ranges point into the handle); a CQL search is one row per hit. Anything else gets a
   JSON outline.
+- `comments` prints every comment of an issue, oldest first, as text: a `--- ID AUTHOR CREATED` line, then the body
+  rendered from Atlassian Document Format (a mention as `@Name`, a list item as `- `, code in backticks). It follows
+  `startAt` pages up to 1000 comments and says so when there are more. `issue` shows only the count and the last two.
+- `attachments` lists an issue's attachments, one line each: id, file name, MIME type and size in bytes. With
+  `--out DIR` it downloads each into `DIR/<file name>` (a second attachment with the same name in one run is saved as `ID-NAME`; a file left by an earlier run is replaced) and adds `-> PATH` to its line.
+  A file name holding `/`, `\`, `..`, `:`, `<>"|?*`, a control character, a trailing dot or space, or a Windows
+  device name (CON, NUL, COM1, ...) is not written: its line says "not saved" and the exit
+  code is 1. The file comes from `GET /rest/api/3/attachment/content/{id}` (Data Center:
+  `/secure/attachment/{id}/{name}`) with the read token; Cloud redirects it to its media store, and the token stays
+  behind when a redirect leaves the site. Both are reads: no allow-list, no write token.
 - `snapshot` writes a queue item's ticket snapshot (below).
 
 Searches follow the API's cursors (`nextPageToken` for JQL on Cloud, `startAt` on Data Center, `_links.next` for CQL)
@@ -274,8 +290,8 @@ failed and fresh-enough items. `--all` takes no ITEM, and `--older-than` goes on
 
 ### Waiting on a ticket
 
-An `--after` condition of the form `ticket KEY STATUS` waits on a ticket's status: `ticket ES1-1557 Done`,
-`ticket ES1-1557 In Progress` or `ticket ES1-1557 Ready For Dev`. STATUS is a status name or a status category, case
+An `--after` condition of the form `ticket KEY STATUS` waits on a ticket's status: `ticket PROJ-1557 Done`,
+`ticket PROJ-1557 In Progress` or `ticket PROJ-1557 Ready For Dev`. STATUS is a status name or a status category, case
 ignored. The condition is met when the latest snapshot of KEY (the newest `ticket_fetched` across the queue items
 that track it) matches, with no `atlas queue met`; refresh the snapshots and the waiting items move on their own. A
 KEY that no queue item tracks shows as "no queue item tracks this ticket", since no snapshot of it can be taken: plan
@@ -308,10 +324,10 @@ atlas queue plan --from-jql 'sprint in openSprints() AND assignee = currentUser(
 
 ## Writes
 
-Four writes, each the same through the command line and the MCP tool `track_write` (`verb` is `comment`,
-`transition`, `edit` or `page_update`; the other flags are fields of the same names; `apply` is false unless set):
-a Jira comment, a transition, an edit of assignee, labels and sprint, and a Confluence page update. Nothing creates or
-deletes.
+Five writes: a Jira comment, a new Jira issue, a transition, an edit of assignee, labels and sprint, and a Confluence
+page update. Four are the same through the command line and the MCP tool `track_write` (`verb` is `comment`,
+`transition`, `edit` or `page_update`; the other flags are fields of the same names; `apply` is false unless set);
+`create` is the command line's only. Nothing deletes.
 
 `track_write` is a tool of its own, marked as a write (no `readOnlyHint`), so a client asks before it runs unless its
 permissions allow `track_write` by name; `note` stays read only. A client that allows `track_write` without asking lets
@@ -325,7 +341,7 @@ Turn them on with a write token of its own and an allow-list (nothing is allowed
   "jira_write_token_env": "ATLASSIAN_WRITE_TOKEN",
   "confluence_write_token_env": "CONFLUENCE_WRITE_TOKEN",
   "writes": {
-    "jira": {"PROJ": ["comment", "transition", "assignee", "labels", "sprint"]},
+    "jira": {"PROJ": ["comment", "create", "transition", "assignee", "labels", "sprint"]},
     "confluence": {"4456": ["page_update"]},
     "journal_lane": "PROJECT-TRACKING"
   }
@@ -361,6 +377,31 @@ a read-only setup never touches it. A set write variable that is empty or unset 
   whose tags do not nest cannot be scoped and is refused with the reason. The body is Confluence storage format. The
   model sends only the section, which is most of the saving against the Atlassian MCP; the request to Confluence still
   carries the whole page body (atlas reads the page and splices the section in).
+- **A new issue.** `atlas track create PROJ --summary S` posts one issue (`POST /rest/api/3/issue`) of type `--type`
+  (default `Task`) to project PROJ, which `writes.jira.PROJ` must allow `create` for; nothing is read first, since
+  there is no issue yet. `--parent KEY`, `--labels a,b`, `--assignee` (`me`, `none`, an account id, or a name looked up
+  among the project's assignable accounts) and `--body`/`--body-file` (the description) are optional. `--sprint ID` puts
+  it in a sprint through the sprint custom field, found in the field list as an edit finds it, with the numeric id as
+  its value. The `create` verb covers all of these fields: `assignee`, `labels` and `sprint` in the list gate edits
+  only. `--apply` prints the new key first: `PROJ-99 created: Task in PROJ journal:...`. The same create (same project, summary and parent, in any lane
+  ) sent within ten minutes is refused unless `--again`, and a 5xx or a dropped connection is never retried (a
+  second POST would be a second issue): it says to check with a JQL search.
+- **Markup in a comment or a description.** On Cloud the body becomes Atlassian Document Format: a blank line starts a
+  paragraph and a single line break is a hard break, as plain text always was. On top of that:
+  - `@[ACCOUNT_ID|Display Name]` is a real mention (it notifies the account); the reply shows `@Display Name`.
+  - `**bold**` is bold and `` `code` `` is inline code.
+  - A bare `https://...` (or `http://`) URL is a link; a trailing `.`, `,` or `;`, and a `)` with no `(` before it, stay outside it (a balanced `Rust_(language)` keeps its paren). A link needs something after the scheme.
+  - A line starting `- ` or `* ` is a bullet list item; consecutive ones make one list.
+
+  Text with none of these markers is sent exactly as before. Data Center takes the body as it is (its own wiki
+  markup), with no conversion.
+
+  A dry run names the builder it used on a line of its own: `body: adf-rich` renders the markup above,
+  `body: adf-plain` (the plain builder, which no release selects today: `BUILDER` is `Rich` in src/trackers/adf.rs) would post it literally, and `body: text` is Data Center.
+  When the builder is plain and the body has markup, the dry run adds `warning: adf-plain posts this markup
+  literally: ...`, naming what it found, before anything is sent. `atlas track check` prints the same as
+  `jira body: adf-rich (rich bodies supported: ...)`. A dry run with no `body:` line, or a `track check` with no
+  `jira body:` line, comes from a build older than both, which posts markup literally.
 - **Errors do not assume a 403.** The refusal names the HTTP status and what it usually means (token scopes, the
   project's permission, the allow-list) without claiming one cause. Refusals and failures print to stderr; a success to
   stdout.

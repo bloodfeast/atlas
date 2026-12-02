@@ -1484,3 +1484,7 @@ mod tests {
 #[cfg(test)]
 #[path = "protocol_profile_tests.rs"]
 mod tests_profile;
+
+#[cfg(test)]
+#[path = "protocol_footer_tests.rs"]
+mod tests_footer;

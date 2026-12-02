@@ -87,6 +87,16 @@ impl SubagentContext {
     }
 }
 
+/// The pull profile's footer settings (`pull`, see [`crate::profile`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PullSettings {
+    /// `pull.footer`.
+    pub footer: crate::profile::FooterMode,
+    /// `pull.footer_session_tokens`: the footer's budget for one
+    /// conversation, in tokens (0 sends none).
+    pub footer_session_tokens: usize,
+}
+
 impl RecallSettings {
     /// The gate these settings describe.
     pub fn gate(&self, hybrid: bool) -> super::recall::Gate {
@@ -185,6 +195,8 @@ pub struct Settings {
     pub snapshot_cap: u64,
     /// Recall settings.
     pub recall: RecallSettings,
+    /// The pull profile's related-records footer (`pull`).
+    pub pull: PullSettings,
     /// The packed embedding model the gate scores meaning with (see
     /// [`crate::models::semantic_model`]). A missing file leaves the gate
     /// lexical until it appears.
@@ -382,6 +394,10 @@ impl Settings {
                         lane_chars: x.lane_chars.map_or(d.lane_chars, |n| if n == 0 { 0 } else { n.max(16) }),
                     }
                 },
+            },
+            pull: {
+                let p = c.and_then(|c| c.pull.clone()).unwrap_or_default();
+                PullSettings { footer: p.footer.unwrap_or_default(), footer_session_tokens: p.footer_session_tokens.unwrap_or(crate::profile::FOOTER_SESSION_TOKENS) }
             },
             model: crate::models::semantic_model(c, db),
             embed_threads: c.and_then(|c| c.semantic.as_ref()).and_then(|s| s.threads).unwrap_or(crate::config::DEFAULT_EMBED_THREADS).max(1),

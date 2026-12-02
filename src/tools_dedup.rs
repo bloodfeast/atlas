@@ -87,6 +87,8 @@ struct Heard {
     forget: Vec<(String, u64)>,
     /// Hooks noted by the reading thread so far.
     read: u64,
+    /// The place of the first hook call of any event (a session or none).
+    any: Option<u64>,
 }
 
 /// A handle that notes hook calls, for the thread that reads them.
@@ -120,20 +122,20 @@ impl Announcer {
         // A `${path}` the hook input lacked may arrive unsubstituted; it means empty.
         let get = |k: &str| args.get(k).and_then(Value::as_str).filter(|x| !(x.starts_with("${") && x.ends_with('}'))).unwrap_or("");
         let session = get("session_id");
-        if session.is_empty() {
-            return;
-        }
         let Ok(mut h) = self.0.lock() else { return };
-        let event = get("event");
-        if !matches!(event, "PreToolUse" | "PreCompact") {
-            return;
-        }
+        // Every hook event takes its place in the stream, and the first of
+        // any kind is when the pull footer goes off ([`Dedup::hook_seen`]).
         let seq = if stamped {
             h.read += 1;
             h.read
         } else {
             0
         };
+        h.any = Some(h.any.map_or(seq, |s| s.min(seq)));
+        let event = get("event");
+        if session.is_empty() || !matches!(event, "PreToolUse" | "PreCompact") {
+            return;
+        }
         match event {
             "PreToolUse" => {
                 h.hooked = Some(h.hooked.map_or(seq, |s| s.min(seq)));
@@ -222,6 +224,14 @@ impl Dedup {
     /// hooks noted up to it. None, the default, sees every hook noted.
     pub fn set_horizon(&mut self, horizon: Option<u64>) {
         self.horizon = horizon;
+    }
+
+    /// Whether any hook event came before the message being answered in the
+    /// stream (of any event, with or without a session): the pull footer's
+    /// auto-off.
+    pub fn hook_seen(&self) -> bool {
+        let horizon = self.horizon.unwrap_or(u64::MAX);
+        self.heard.0.lock().is_ok_and(|h| h.any.is_some_and(|s| s <= horizon))
     }
 
     /// The caller of a call to `tool` (as the client named it) with the
@@ -530,5 +540,19 @@ mod tests {
         assert_eq!(d.answer(&b, "recall", &args, "x".into(), true), "x");
         // Not a hook's `session/` scope, so a PreCompact never forgets it.
         assert!(!a.contains('/'));
+    }
+
+    /// Any hook event counts for the pull footer, but only a PreCompact
+    /// forgets a session's announcements: a prompt between a PreToolUse and
+    /// its call leaves the call its caller.
+    #[test]
+    fn a_prompt_is_seen_but_forgets_nothing() {
+        let mut d = Dedup::default();
+        let a = json!({"id": "X-1"});
+        assert!(!d.hook_seen());
+        pre(&mut d, "s", "a1", "lookup");
+        d.hook(&json!({"event": "UserPromptSubmit", "session_id": "s", "prompt": "hi"}));
+        assert!(d.hook_seen());
+        assert_eq!(d.caller("lookup", &a, None).as_deref(), Some("s/a1"));
     }
 }

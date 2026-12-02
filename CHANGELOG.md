@@ -14,6 +14,57 @@ Sections are not written here by hand. Each pull request adds a fragment, `chang
 and section, and `cargo xtask version` folds the pending fragments into one section for the next release, in
 the order above, and sets the version by replaying them in merge order (`changes/README.md`).
 
+## v0.14.0
+
+### Highlights
+
+- **Atlas can create Jira issues and read their comments and attachments.** `atlas track create`, `atlas track comments` and `atlas track attachments` join the existing comment writes, which now take mentions, bold, code, links and bullet lists. Writes stay dry-run until `--apply`, and two writes sent at the same moment make one.
+- **Reads in a linked git worktree get the code index's help, and cost less.** A file in a worktree now gets its outline and item annotations, and git's files are read once per checkout.
+- **Subagents start sooner, and a per-score explore cadence is available for the task judge.** The SubagentStart hook reads the lane list once, and `orchestrate.judge.explore_every_by_score` sets how often a given demand score is routed to explore.
+
+### Features
+
+- **Reads in a git worktree now get the code index's help.** A file in a linked worktree of an indexed
+  repository, such as Claude Code's `.claude/worktrees/` or a worktree beside the checkout, used to get no
+  outline or item annotations. It is now scanned from its own bytes and mapped to the root it belongs to,
+  with that root's walk rules, `exclude` globs and size limit. Nothing is written to the index.
+  Thanks to @serkankose (#27).
+- **Answers to clients without hooks can end with related records, off by default.** With `pull.footer` set to `on` (or `auto`, which goes off once a hook is seen), a read answer to a pull client that has a conversation key gets up to 150 tokens of pointers to related records, 1500 tokens a conversation (`pull.footer_session_tokens`), shown once each and never journal entries. It ships off because the new pull arm of the memory eval (`cargo xtask memory-eval --pull`) found it changed no answer and saved no follow-up call for about 1,429 tokens per 100 conversations; it is turned on by default only once a harder question set shows payback.
+- **`atlas track create` makes a Jira issue.** `atlas track create PROJ --summary S` with an optional type, parent,
+  labels, assignee, sprint and description. It is dry-run until `--apply`, allowed per project by the new `create`
+  verb in `writes.jira`, and prints the new key.
+- **Comments and descriptions take mentions, bold, code, links and bullet lists.** On Cloud,
+  `@[ACCOUNT_ID|Name]` notifies that person, `**bold**` and `` `code` `` are formatted, a bare URL is a link, and
+  lines starting `- ` make a list. Plain text is sent exactly as before.
+- **`atlas track comments KEY` and `atlas track attachments KEY [--out DIR]`.** The first prints every comment as
+  text, with mentions as `@Name`. The second lists an issue's attachments and, with `--out`, saves the files. A file
+  name that would leave the folder, or that Windows treats as a drive, stream or device (`C:x`, `NUL.txt`, a trailing
+  dot), is refused; a second attachment with the same name is saved as `ID-NAME`, not over the first. Terminal escape
+  characters are stripped from what is printed. `create --sprint none` is refused, and a repeat create is caught
+  across lanes (same project, summary and parent). A URL keeps a balanced `)`.
+- **A score can have its own explore cadence.** `orchestrate.judge.explore_every_by_score` (for example `{"4": {"every": 2, "launches": 30}}`) makes every Nth routed launch at a demand score the explore launch for that score's first M launches, then `explore_every` applies again. The counters persist beside the explore counter, and the denial and context lines name the cadence and the launches left. Bad scores or counts are config errors naming the key (#468).
+
+### Fixes
+
+- **A memory hub keeps its file name when a sibling hub is deleted.** After a hand-deleted hub, the rebuild no longer hands a surviving hub's name to a different topic, so links to it from notes and briefs still point at the same memories.
+- **Two `atlas track` comments or creates sent at the same moment make one.** The second waits for the first and is then
+  refused as a repeat. A journal that cannot be read now stops an applied comment or create (`--again` sends it
+  anyway) instead of switching the repeat check off.
+- **Reads of files in a linked git worktree cost less.** Git's files are read once per checkout, not on every read.
+- **`atlas track comment` and `track create` say how the body will be built, and warn when markup would post
+  literally.** The dry run names the builder (`body: adf-rich` or `body: adf-plain`); `track check` reports whether
+  rich bodies are supported; a build on the plain builder (none ships today) would warn before `--apply` when the body has `**bold**`, `` `code` ``, a
+  `- ` list or a link.
+- **A subagent starts sooner.** The SubagentStart hook used to read the store's lane list twice for every agent it
+  started. It now reads it once, and reads it again only after the store changes. On a copy of a real store, a
+  6 KB launch brief now answers in about 125 ms at p50 instead of 150 to 160 ms, and real launch briefs in about
+  70 ms instead of 100 ms. The cost stays flat as the brief grows from 1 KB to 24 KB.
+- **A handle store commits without waiting on the disk.** It opens the index database in WAL with synchronous NORMAL, as
+  the store does, so a 120-file PR digest no longer costs 3 or 4 disk syncs per file: its route test fell from 9.5 s to 2.4 s
+  on Windows and from 33 s on a Linux container. The serve-log property tests send the same random texts through the text
+  each exit and panic line is built from, and keep a sample through real files: 17 minutes became 8 seconds.
+- **Track writes check for repeats more carefully.** A dry run of a tracker comment or create now says so when it could not read the journal to look for a repeat, instead of saying nothing. The lock that makes two simultaneous writes one no longer depends on the store file already existing. A worktree's git link rewritten to the same length within one clock tick is now noticed by the checkout cache.
+
 ## v0.13.0
 
 ### Highlights

@@ -1,5 +1,5 @@
-//! Project tracking writes: a Jira comment, a transition, a field edit
-//! (assignee, labels, sprint) and a Confluence page update.
+//! Project tracking writes: a Jira comment, a new issue, a transition, a
+//! field edit (assignee, labels, sprint) and a Confluence page update.
 //!
 //! A module of its own (journal:ATLAS-TRACKERS:0044): the read [`super::api::Client`]
 //! stays GET-only, and every call a write makes is in [`WRITE_ENDPOINTS`] or
@@ -21,12 +21,14 @@ use crate::json;
 use crate::json::{Map, Value};
 use crate::memory::{Draft, MemoryStore};
 
-/// The four writes.
+/// The five writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Verb {
     /// A Jira comment.
     #[default]
     Comment,
+    /// A new Jira issue.
+    Create,
     /// A Jira transition.
     Transition,
     /// A Jira field edit (assignee, labels, sprint).
@@ -40,6 +42,7 @@ impl Verb {
     pub fn word(self) -> &'static str {
         match self {
             Verb::Comment => "comment",
+            Verb::Create => "create",
             Verb::Transition => "transition",
             Verb::Edit => "edit",
             Verb::PageUpdate => "page-update",
@@ -48,7 +51,7 @@ impl Verb {
 
     /// The verb of a command word or an op argument (`page-update` or `page_update`).
     pub fn parse(s: &str) -> Option<Verb> {
-        [Verb::Comment, Verb::Transition, Verb::Edit, Verb::PageUpdate].into_iter().find(|v| v.word() == s.replace('_', "-"))
+        [Verb::Comment, Verb::Create, Verb::Transition, Verb::Edit, Verb::PageUpdate].into_iter().find(|v| v.word() == s.replace('_', "-"))
     }
 
     fn confluence(self) -> bool {
@@ -61,10 +64,19 @@ impl Verb {
 pub struct WriteArgs {
     /// Which write.
     pub verb: Verb,
-    /// The issue key, or the page id.
+    /// The issue key, the page id, or (create) the project key.
     pub target: String,
-    /// A comment's text, or a page's body (section or whole).
+    /// A comment's text, a new issue's description, or a page's body
+    /// (section or whole).
     pub body: Option<String>,
+    /// A new issue's summary.
+    pub summary: Option<String>,
+    /// A new issue's type name (default `Task`).
+    pub issue_type: Option<String>,
+    /// A new issue's parent key.
+    pub parent: Option<String>,
+    /// A new issue's labels.
+    pub labels: Vec<String>,
     /// Send a comment although the same one went within ten minutes.
     pub again: bool,
     /// A transition's target: a status or transition name, or a transition id.
@@ -112,6 +124,8 @@ pub struct Env<'a> {
     pub sleep: &'a dyn Fn(Duration),
     /// Seconds since the epoch.
     pub now_s: u64,
+    /// The ADF builder for a Cloud body: [`super::adf::BUILDER`] outside tests.
+    pub body: super::adf::Builder,
 }
 
 /// A write call atlas may send.
@@ -137,6 +151,13 @@ pub const WRITE_ENDPOINTS: &[WriteEndpoint] = &[
         product: Product::Jira,
         cloud: "/rest/api/3/issue/{key}/comment",
         dc: "/rest/api/2/issue/{key}/comment",
+    },
+    WriteEndpoint {
+        name: "create",
+        method: WriteMethod::Post,
+        product: Product::Jira,
+        cloud: "/rest/api/3/issue",
+        dc: "/rest/api/2/issue",
     },
     WriteEndpoint {
         name: "transition",
@@ -193,7 +214,12 @@ impl WriteArgs {
     /// without its value, a file that cannot be read.
     pub fn from_argv(verb: Verb, args: &[String]) -> Result<WriteArgs, String> {
         let cmd = verb.word();
-        let target = args.first().filter(|a| !is_flag(a)).ok_or_else(|| format!("atlas track {cmd}: missing its {}", if verb.confluence() { "page id" } else { "issue key" }))?;
+        let what = match verb {
+            Verb::PageUpdate => "page id",
+            Verb::Create => "project key",
+            _ => "issue key",
+        };
+        let target = args.first().filter(|a| !is_flag(a)).ok_or_else(|| format!("atlas track {cmd}: missing its {what}"))?;
         let mut a = WriteArgs { verb, target: target.clone(), ..WriteArgs::default() };
         let mut i = 1;
         while i < args.len() {
@@ -203,7 +229,7 @@ impl WriteArgs {
                 "--apply" => a.apply = true,
                 "--append" => a.append = true,
                 "--body" | "--body-file" | "--to" | "--assignee" | "--labels-add" | "--labels-remove" | "--sprint" | "--section" | "--title"
-                | "--expect-version" | "--message" | "--lane" => {
+                | "--expect-version" | "--message" | "--lane" | "--summary" | "--type" | "--parent" | "--labels" => {
                     i += 1;
                     let v = args.get(i).ok_or_else(|| format!("atlas track {cmd}: {flag} needs a value"))?.clone();
                     match flag {
@@ -222,10 +248,21 @@ impl WriteArgs {
                             a.expect_version = Some(v.parse().map_err(|_| format!("atlas track {cmd}: --expect-version {v:?}: a number"))?)
                         }
                         "--message" => a.message = Some(v),
+                        "--summary" => a.summary = Some(v),
+                        "--type" => a.issue_type = Some(v),
+                        "--parent" => a.parent = Some(v),
+                        "--labels" => a.labels = list(&v),
                         _ => a.lane = Some(v),
                     }
                 }
                 _ => return Err(format!("atlas track {cmd}: unknown argument {flag:?}\n{}", super::USAGE)),
+            }
+            if let Some(f) = misplaced(verb, flag) {
+                return Err(format!(
+                    "atlas track {cmd}: {f} is for atlas track {}\n{}",
+                    if verb == Verb::Create { "edit" } else { "create" },
+                    super::USAGE
+                ));
             }
             i += 1;
         }
@@ -269,7 +306,8 @@ impl WriteArgs {
         let verb = st("verb")?
             .as_deref()
             .and_then(Verb::parse)
-            .ok_or("track: verb is one of comment, transition, edit, page_update")?;
+            .filter(|v| *v != Verb::Create)
+            .ok_or("track: verb is one of comment, transition, edit, page_update (create is the command line's: atlas track create)")?;
         let target = st("target")?.ok_or("track: target is required (an issue key, or a page id)")?;
         let body = match (st("body")?, st("body_file")?) {
             (Some(b), None) => Some(b),
@@ -285,6 +323,10 @@ impl WriteArgs {
             verb,
             target,
             body,
+            summary: None,
+            issue_type: None,
+            parent: None,
+            labels: Vec::new(),
             again: bl("again")?,
             to: st("to")?,
             assignee: st("assignee")?,
@@ -302,7 +344,18 @@ impl WriteArgs {
     }
 }
 
-/// `atlas track comment|transition|edit|page-update ...`.
+/// A flag that belongs to another verb and would be dropped here: a
+/// create's fields on another verb, or an edit's label flags on a create.
+fn misplaced(verb: Verb, flag: &str) -> Option<&str> {
+    let bad = if verb == Verb::Create {
+        ["--labels-add", "--labels-remove"].contains(&flag)
+    } else {
+        ["--summary", "--type", "--parent", "--labels"].contains(&flag)
+    };
+    bad.then_some(flag)
+}
+
+/// `atlas track comment|create|transition|edit|page-update ...`.
 ///
 /// # Errors
 ///
@@ -314,7 +367,7 @@ pub fn cli(word: &str, args: &[String], ctx: &Ctx<'_>, s: &Settings) -> Result<E
     let curl = super::http::Curl::default();
     let sleep = |d: Duration| std::thread::sleep(d);
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let r = run(ctx, s, &Env { t: &curl, sleep: &sleep, now_s }, &a);
+    let r = run(ctx, s, &Env { t: &curl, sleep: &sleep, now_s, body: super::adf::BUILDER }, &a);
     // What was done or shown goes to stdout; a refusal or failure to stderr.
     if r.code == 0 {
         println!("{}", r.text);
@@ -334,7 +387,7 @@ pub fn run_map(ctx: &Ctx<'_>, s: &Settings, m: &Map) -> Result<Reply, String> {
     let curl = super::http::Curl::default();
     let sleep = |d: Duration| std::thread::sleep(d);
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    Ok(run(ctx, s, &Env { t: &curl, sleep: &sleep, now_s }, &a))
+    Ok(run(ctx, s, &Env { t: &curl, sleep: &sleep, now_s, body: super::adf::BUILDER }, &a))
 }
 
 /// What replacing or extending one section did to a page body.
@@ -522,6 +575,18 @@ pub fn check_line(s: &Settings, ctx: &Ctx<'_>, confluence: bool) -> String {
     }
 }
 
+/// The `check` line for comment and description bodies: the builder, and
+/// whether it renders markup (atlas-dev #457).
+pub fn body_line(s: &Settings, b: super::adf::Builder) -> String {
+    if !s.auth.is_cloud() {
+        return "jira body: text (Data Center takes it as it is)".into();
+    }
+    match b {
+        super::adf::Builder::Rich => "jira body: adf-rich (rich bodies supported: **bold**, `code`, - lists, links, mentions)".into(),
+        super::adf::Builder::Plain => "jira body: adf-plain (rich bodies not supported: markup posts literally)".into(),
+    }
+}
+
 fn refuse(t: impl Into<String>) -> Reply {
     Reply { text: t.into(), code: 2 }
 }
@@ -567,30 +632,6 @@ fn text_of(v: &Value, ptr: &str) -> String {
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
     }
-}
-
-/// A Jira comment body in Atlassian Document Format: one paragraph per blank
-/// line, a hard break per line break; plain text, no Markdown.
-fn adf(text: &str) -> Value {
-    let paras: Vec<Value> = text
-        .split("\n\n")
-        .map(|p| p.trim_matches(|c| c == '\n' || c == '\r'))
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let mut content: Vec<Value> = Vec::new();
-            for (i, line) in p.split('\n').enumerate() {
-                if i > 0 {
-                    content.push(json!({"type": "hardBreak"}));
-                }
-                let line = line.trim_end_matches('\r');
-                if !line.is_empty() {
-                    content.push(json!({"type": "text", "text": line}));
-                }
-            }
-            json!({"type": "paragraph", "content": content})
-        })
-        .collect();
-    json!({"type": "doc", "version": 1, "content": paras})
 }
 
 /// One request a write is about to make.
@@ -644,6 +685,9 @@ pub fn run(ctx: &Ctx<'_>, s: &Settings, env: &Env<'_>, a: &WriteArgs) -> Reply {
 }
 
 fn valid_target(a: &WriteArgs) -> bool {
+    if a.verb == Verb::Create {
+        return project_key_shaped(&a.target);
+    }
     if a.verb.confluence() {
         !a.target.is_empty() && a.target.len() <= 32 && a.target.bytes().all(|b| b.is_ascii_digit())
     } else {
@@ -660,7 +704,11 @@ fn go<'a>(ctx: &'a Ctx<'a>, s: &'a Settings, env: &'a Env<'a>, a: &'a WriteArgs)
         .write_auth(a.verb.confluence())
         .map_err(|key| refuse(format!("{label}: no {key} in project_tracking.atlassian: this setup is read-only; nothing sent")))?;
     if !valid_target(a) {
-        let what = if a.verb.confluence() { "a page id is digits" } else { "an issue key is PROJECT-NUMBER" };
+        let what = match a.verb {
+            Verb::PageUpdate => "a page id is digits",
+            Verb::Create => "a project key is letters, digits and _, starting with a letter",
+            _ => "an issue key is PROJECT-NUMBER",
+        };
         return Err(refuse(format!("{who}: {what}; nothing sent")));
     }
     if let Some(l) = &a.lane {
@@ -693,11 +741,15 @@ fn go<'a>(ctx: &'a Ctx<'a>, s: &'a Settings, env: &'a Env<'a>, a: &'a WriteArgs)
         cx.wcred = Some(Credential::resolve(&wauth, ctx.env).map_err(|m| refuse(format!("{}: {m}; nothing sent", cx.who)))?);
         MemoryStore::open(ctx.store).map_err(|e| refuse(format!("{}: the journal store cannot be opened ({e}); nothing sent", cx.who)))?;
     }
-    if !a.verb.confluence() {
+    if a.verb == Verb::Create {
+        // No issue yet: the project typed is the project written to.
+        cx.allowed(&a.target, &need, "")?;
+    } else if !a.verb.confluence() {
         cx.allow_jira(&need)?;
     }
     match a.verb {
         Verb::Comment => cx.comment(),
+        Verb::Create => cx.create(),
         Verb::Transition => cx.transition(),
         Verb::Edit => cx.edit(),
         Verb::PageUpdate => cx.page_update(),
@@ -751,6 +803,7 @@ impl<'a> Cx<'a> {
         let mut need: Vec<&str> = Vec::new();
         match a.verb {
             Verb::Comment => need.push("comment"),
+            Verb::Create => need.push("create"),
             Verb::Transition => need.push("transition"),
             _ => {
                 if a.assignee.is_some() {
@@ -816,14 +869,38 @@ impl<'a> Cx<'a> {
     fn check_input(&self) -> Res<()> {
         let a = self.a;
         let bad = |m: &str| Err(refuse(format!("{}: {m}; nothing sent", self.who)));
+        let sprint_ok = |sp: &str| sp == "none" || (!sp.is_empty() && sp.len() <= 12 && sp.bytes().all(|b| b.is_ascii_digit()));
         match a.verb {
+            Verb::Create => {
+                let summary = a.summary.as_deref().unwrap_or("").trim();
+                if summary.is_empty() {
+                    return bad("a new issue needs --summary");
+                }
+                if summary.contains(['\n', '\r']) || summary.chars().count() > 255 {
+                    return bad("--summary is one line of at most 255 characters");
+                }
+                if a.issue_type.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                    return bad("--type names an issue type (Task, Bug, Story, ...)");
+                }
+                if a.parent.as_deref().is_some_and(|p| !issue_key_shaped(p)) {
+                    return bad("--parent is an issue key, PROJECT-NUMBER");
+                }
+                if a.sprint.as_deref().is_some_and(|sp| !sprint_ok(sp)) {
+                    return bad("--sprint takes a numeric sprint id or none (a sprint name is not looked up)");
+                }
+                if a.sprint.as_deref() == Some("none") {
+                    return bad("--sprint none has nothing to clear on a new issue; leave --sprint out");
+                }
+                if a.labels.iter().any(|l| l.contains(char::is_whitespace)) {
+                    return bad("a label holds no spaces");
+                }
+                Ok(())
+            }
             Verb::Comment if a.body.as_deref().is_none_or(|b| b.trim().is_empty()) => bad("a comment needs --body or --body-file with text"),
             Verb::Transition if a.to.as_deref().is_none_or(|t| t.trim().is_empty()) => bad("a transition needs --to NAME|ID"),
             Verb::Edit => {
-                if let Some(sp) = &a.sprint {
-                    if sp != "none" && !(!sp.is_empty() && sp.len() <= 12 && sp.bytes().all(|b| b.is_ascii_digit())) {
-                        return bad("--sprint takes a numeric sprint id or none (a sprint name is not looked up)");
-                    }
+                if a.sprint.as_deref().is_some_and(|sp| !sprint_ok(sp)) {
+                    return bad("--sprint takes a numeric sprint id or none (a sprint name is not looked up)");
                 }
                 if a.labels_add.iter().chain(&a.labels_remove).any(|l| l.contains(char::is_whitespace)) {
                     return bad("a label holds no spaces");
@@ -949,7 +1026,7 @@ impl<'a> Cx<'a> {
     /// Journals an applied write and answers in one line.
     fn finish(&self, o: Outcome) -> Res<Reply> {
         let unknown = o.status == "unknown";
-        let sha = crate::sha256::hex(o.plan.body.as_bytes());
+        let sha = self.dup_sha(&o.plan);
         let handle = self.handle("sent", &o.plan.body).unwrap_or_else(|| "none".into());
         let site = origin(&o.plan.url);
         let word = self.a.verb.word();
@@ -957,7 +1034,11 @@ impl<'a> Cx<'a> {
             "verb: {word}\ntarget: {}\nsite: {site}\nstatus: {}\nresult: {}\nbody_sha: {sha}\nhandle: {handle}\nat: {}",
             self.a.target, o.status, if unknown { "unknown" } else { &o.result }, self.env.now_s
         );
-        let title = format!("track {word} {}: {}", self.a.target, o.result);
+        let title = if self.a.verb == Verb::Create && !unknown {
+            format!("track {word} {}: {} {}", self.a.target, o.subject, o.result)
+        } else {
+            format!("track {word} {}: {}", self.a.target, o.result)
+        };
         let d = Draft {
             title: cut(&title, 200),
             meta,
@@ -977,12 +1058,14 @@ impl<'a> Cx<'a> {
             Ok(key)
         })();
         match key {
-            Ok(key) if unknown => Ok(fail(format!(
-                "{}: outcome unknown: check with atlas track {} {} (the write may have been applied); {key}",
-                self.who,
-                if self.a.verb.confluence() { "page" } else { "issue" },
-                self.a.target
-            ))),
+            Ok(key) if unknown => {
+                let check = match self.a.verb {
+                    Verb::PageUpdate => format!("atlas track page {}", self.a.target),
+                    Verb::Create => format!("atlas track jql \"project = {} AND created >= -15m\"", self.a.target),
+                    _ => format!("atlas track issue {}", self.a.target),
+                };
+                Ok(fail(format!("{}: outcome unknown: check with {check} (the write may have been applied); {key}", self.who)))
+            }
             Ok(key) => {
                 let tail = format!(" {key}");
                 let head = format!("{} ", o.subject);
@@ -1000,35 +1083,114 @@ impl<'a> Cx<'a> {
 
     // ---- comment
 
-    /// The newest journal entry for this same comment, and its age.
-    fn recent_duplicate(&self, sha: &str) -> Option<(String, u64)> {
-        let store = MemoryStore::open(self.ctx.store).ok()?;
+    /// The newest journal entry for this same comment (or create), and its age.
+    ///
+    /// One query over every lane (`--lane X` on a repeat must not slip past)
+    /// for the notes whose meta carries this body's hash, not one query per
+    /// lane. `Err` when the journal cannot be read: the check is not made.
+    fn recent_duplicate(&self, sha: &str) -> Result<Option<(String, u64)>, String> {
+        let prefix = format!("track {} ", self.a.verb.word());
+        let site = origin(self.s.jira_base());
+        let store = MemoryStore::open(self.ctx.store).map_err(|e| e.to_string())?;
         let meta = |m: &str, k: &str| m.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
-        let found = store.lane(&self.lane).ok()?.into_iter().rev().find(|h| {
-            h.title.starts_with("track comment ")
-                && meta(&h.meta, "target:").as_deref() == Some(self.a.target.as_str())
-                && meta(&h.meta, "body_sha:").as_deref() == Some(sha)
-        })?;
-        let at: u64 = meta(&found.meta, "at:")?.parse().ok()?;
+        let at_of = |h: &crate::memory::Head| meta(&h.meta, "at:").and_then(|t| t.parse::<u64>().ok());
+        let hits = store.entries_with_line_no_body("note", &format!("body_sha: {sha}")).map_err(|e| e.to_string())?;
+        let found = hits
+            .into_iter()
+            .filter(|h| {
+                h.title.starts_with(&prefix)
+                    && meta(&h.meta, "target:").as_deref() == Some(self.a.target.as_str())
+                    && meta(&h.meta, "body_sha:").as_deref() == Some(sha)
+                    && meta(&h.meta, "site:").as_deref() == Some(site.as_str())
+            })
+            .filter_map(|h| Some((at_of(&h)?, h)))
+            .max_by_key(|(at, _)| *at);
+        let Some((at, h)) = found else { return Ok(None) };
         let age = self.env.now_s.saturating_sub(at);
-        (age < DUPLICATE_WINDOW_S).then_some((found.key, age))
+        Ok((age < DUPLICATE_WINDOW_S).then_some((h.key, age)))
+    }
+
+    /// The lock that makes the duplicate check and the journal entry of an
+    /// applied comment or create one step: a second one waits for the first,
+    /// then finds its entry. `None` when nothing is sent (a dry run, `--again`).
+    /// The lock is a sibling file of the store, so it does not need the store
+    /// file to exist yet.
+    fn dup_lock(&self) -> Res<Option<crate::fsio::FileLock>> {
+        if !self.a.apply || self.a.again {
+            return Ok(None);
+        }
+        let mut name = self.ctx.store.file_name().unwrap_or_default().to_os_string();
+        name.push(".track");
+        crate::fsio::FileLock::acquire(&self.ctx.store.with_file_name(name)).map(Some).map_err(|e| refuse(format!("{}: {e}; nothing sent", self.who)))
+    }
+
+    /// What makes a write the same one again: a comment's body, or a create's
+    /// project, summary and parent (never the lane, labels or the rest).
+    fn dup_sha(&self, plan: &Plan) -> String {
+        if self.a.verb == Verb::Create {
+            let key = format!("{}\n{}\n{}", self.a.target, self.a.summary.as_deref().unwrap_or("").trim(), self.a.parent.as_deref().unwrap_or("").trim());
+            crate::sha256::hex(key.as_bytes())
+        } else {
+            crate::sha256::hex(plan.body.as_bytes())
+        }
+    }
+
+    /// Refuses the same comment or create sent within the window, unless `--again`.
+    /// A dry run whose check could not be made answers with a line saying so.
+    fn not_again(&self, plan: &Plan, what: &str) -> Res<Option<String>> {
+        if self.a.again {
+            return Ok(None);
+        }
+        match self.recent_duplicate(&self.dup_sha(plan)) {
+            Ok(Some((key, age))) => {
+                Err(refuse(format!("{}: the same {what} {age} s ago ({key}); add --again to send it anyway; nothing sent", self.who)))
+            }
+            Ok(None) => Ok(None),
+            // A dry run sends nothing: it shows the request and notes the gap.
+            Err(e) if !self.a.apply => Ok(Some(format!("duplicate check skipped: the journal could not be read ({e})"))),
+            Err(e) => Err(refuse(format!("{}: could not check for a duplicate ({e}); add --again to send it unchecked; nothing sent", self.who))),
+        }
+    }
+
+    /// A comment or description body: ADF on Cloud, the text as it is on Data Center.
+    fn rich(&self, text: &str) -> Value {
+        if self.cloud() {
+            self.env.body.doc(text)
+        } else {
+            Value::String(text.to_string())
+        }
+    }
+
+    /// The dry run's lines for a body: the builder it used, and a warning
+    /// when the body has markup that builder posts literally.
+    fn body_lines(&self, text: &str) -> Vec<String> {
+        if !self.cloud() {
+            return vec!["body: text (Data Center takes it as it is)".into()];
+        }
+        let b = self.env.body;
+        let mut out = vec![format!("body: {}", b.name())];
+        let found = super::adf::markup(text);
+        if b != super::adf::Builder::Rich && !found.is_empty() {
+            out.push(format!(
+                "warning: {} posts this markup literally: {}; a build with adf-rich renders it",
+                b.name(),
+                found.join(", ")
+            ));
+        }
+        out
     }
 
     fn comment(&self) -> Res<Reply> {
         let text = self.a.body.as_deref().unwrap_or("").trim_end();
-        let payload = if self.cloud() { json!({"body": adf(text)}) } else { json!({"body": text}) };
+        let payload = json!({"body": self.rich(text)});
         let e = write_ep("comment");
         let plan = Plan { method: e.method, url: self.jira_path_of(e), body: json::to_string(&payload), shown: shown(e, self.cloud()) };
-        if !self.a.again {
-            if let Some((key, age)) = self.recent_duplicate(&crate::sha256::hex(plan.body.as_bytes())) {
-                return Ok(refuse(format!(
-                    "{}: the same comment was added {age} s ago ({key}); add --again to send it anyway; nothing sent",
-                    self.who
-                )));
-            }
-        }
+        let _held = self.dup_lock()?;
+        let gap = self.not_again(&plan, "comment was added")?;
         if !self.a.apply {
-            return Ok(self.dry(&plan, &[]));
+            let mut extra = self.body_lines(text);
+            extra.extend(gap);
+            return Ok(self.dry(&plan, &extra));
         }
         match self.send(&plan) {
             Sent::Resp(r) if (200..300).contains(&r.status) => {
@@ -1125,6 +1287,118 @@ impl<'a> Cx<'a> {
         }
     }
 
+    // ---- people and the sprint field
+
+    /// The assignee field's key (`accountId` on Cloud, `name` on Data
+    /// Center) and its value for `who`: `none` (null), `me` (the write's
+    /// own account, read), a Cloud account id as is, or a name looked up
+    /// among the accounts assignable in `scope` (`issueKey=K` or
+    /// `project=P`), refused unless exactly one matches.
+    fn account(&self, who: &str, scope: &str) -> Res<(&'static str, Value)> {
+        let key = if self.cloud() { "accountId" } else { "name" };
+        let id = match who {
+            "none" => Value::Null,
+            "me" => {
+                let v = self.read("myself", self.s.jira_base(), self.jira_path("myself").trim_start_matches(self.s.jira_base()))?;
+                Value::String(text_of(&v, &format!("/{key}")))
+            }
+            id if self.cloud() && account_id_shaped(id) => Value::String(id.to_string()),
+            q => {
+                let param = if self.cloud() { "query" } else { "username" };
+                let path = format!("{}?{scope}&{param}={}", self.jira_path("assignable").split('?').next().unwrap_or(""), enc(q));
+                let v = self.read("assignable", self.s.jira_base(), path.trim_start_matches(self.s.jira_base()))?;
+                let users = v.as_array().map(Vec::as_slice).unwrap_or_default();
+                let [u] = users else {
+                    return Err(refuse(format!(
+                        "{}: --assignee {q:?}: {} accounts match; give an account id; nothing sent",
+                        self.who,
+                        users.len()
+                    )));
+                };
+                Value::String(text_of(u, &format!("/{key}")))
+            }
+        };
+        Ok((key, id))
+    }
+
+    /// The Sprint custom field's id, from this Jira's field list.
+    fn sprint_field(&self) -> Res<String> {
+        let list = self.read("fields", self.s.jira_base(), self.jira_path("fields").trim_start_matches(self.s.jira_base()))?;
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| text_of(f, "/schema/custom") == "com.pyxis.greenhopper.jira:gh-sprint")
+            .map(|f| text_of(f, "/id"))
+            .filter(|i| !i.is_empty())
+            .ok_or_else(|| refuse(format!("{}: no Sprint field found in this Jira's field list; nothing sent", self.who)))
+    }
+
+    // ---- create
+
+    fn create(&self) -> Res<Reply> {
+        let a = self.a;
+        let project = a.target.as_str();
+        let summary = a.summary.as_deref().unwrap_or("").trim();
+        let kind = a.issue_type.as_deref().map_or("Task", str::trim);
+        let mut fields = Map::new();
+        let mut parts: Vec<String> = vec![format!("{kind} in {project}")];
+        fields.insert("project".into(), json!({"key": project}));
+        fields.insert("summary".into(), Value::String(summary.to_string()));
+        fields.insert("issuetype".into(), json!({"name": kind}));
+        let text = a.body.as_deref().unwrap_or("").trim_end();
+        if !text.trim().is_empty() {
+            fields.insert("description".into(), self.rich(text));
+            parts.push(format!("description {} B", text.len()));
+        }
+        if let Some(p) = &a.parent {
+            fields.insert("parent".into(), json!({"key": p.as_str()}));
+            parts.push(format!("parent {p}"));
+        }
+        if !a.labels.is_empty() {
+            fields.insert("labels".into(), Value::Array(a.labels.iter().map(|l| Value::String(l.clone())).collect()));
+            parts.push(format!("labels {}", a.labels.join(",")));
+        }
+        if let Some(who) = &a.assignee {
+            let (key, id) = self.account(who, &format!("project={}", enc(project)))?;
+            fields.insert("assignee".into(), Value::Object(std::iter::once((key.to_string(), id)).collect()));
+            parts.push(format!("assignee {who}"));
+        }
+        if let Some(sp) = a.sprint.as_deref().filter(|sp| *sp != "none") {
+            // The sprint field takes the sprint's numeric id on create, as on an edit.
+            fields.insert(self.sprint_field()?, Value::from(sp.parse::<u64>().unwrap_or(0)));
+            parts.push(format!("sprint {sp}"));
+        }
+        let e = write_ep("create");
+        let path = if self.cloud() { e.cloud } else { e.dc };
+        let plan = Plan {
+            method: e.method,
+            url: format!("{}{path}", self.s.jira_base()),
+            body: json::to_string(&json!({"fields": Value::Object(fields)})),
+            shown: shown(e, self.cloud()),
+        };
+        let _held = self.dup_lock()?;
+        let gap = self.not_again(&plan, "issue was created")?;
+        if !a.apply {
+            let mut extra = vec![format!("create: {}; summary {summary:?}", parts.join(", "))];
+            if !text.trim().is_empty() {
+                extra.extend(self.body_lines(text));
+            }
+            extra.extend(gap);
+            return Ok(self.dry(&plan, &extra));
+        }
+        // Never retried: a second POST would make a second issue.
+        match self.send(&plan) {
+            Sent::Resp(r) if (200..300).contains(&r.status) => {
+                let key = json::parse(&String::from_utf8_lossy(&r.body)).map(|v| text_of(&v, "/key")).unwrap_or_default();
+                let subject = if key.is_empty() { project.to_string() } else { key };
+                self.finish(Outcome { subject, result: format!("created: {}", parts[0]), status: r.status.to_string(), plan })
+            }
+            Sent::Resp(r) if r.status >= 500 => self.unknown(plan, "server error"),
+            Sent::Resp(r) => Ok(self.http_fail(&plan, &r, self.s.jira_base())),
+            Sent::Down(f) => self.unknown(plan, &f.describe(self.s.timeout())),
+        }
+    }
+
     // ---- edit
 
     fn edit(&self) -> Res<Reply> {
@@ -1146,44 +1420,12 @@ impl<'a> Cx<'a> {
             parts.push(p);
         }
         if let Some(who) = &a.assignee {
-            let key = if self.cloud() { "accountId" } else { "name" };
-            let id = match who.as_str() {
-                "none" => Value::Null,
-                "me" => {
-                    let v = self.read("myself", self.s.jira_base(), self.jira_path("myself").trim_start_matches(self.s.jira_base()))?;
-                    Value::String(text_of(&v, &format!("/{key}")))
-                }
-                id if self.cloud() && account_id_shaped(id) => Value::String(id.to_string()),
-                q => {
-                    let param = if self.cloud() { "query" } else { "username" };
-                    let path = format!("{}?issueKey={}&{param}={}", self.jira_path("assignable").split('?').next().unwrap_or(""), enc(&a.target), enc(q));
-                    let v = self.read("assignable", self.s.jira_base(), path.trim_start_matches(self.s.jira_base()))?;
-                    let users = v.as_array().map(Vec::as_slice).unwrap_or_default();
-                    let [u] = users else {
-                        return Ok(refuse(format!(
-                            "{}: --assignee {q:?}: {} accounts match; give an account id; nothing sent",
-                            self.who,
-                            users.len()
-                        )));
-                    };
-                    Value::String(text_of(u, &format!("/{key}")))
-                }
-            };
+            let (key, id) = self.account(who, &format!("issueKey={}", enc(&a.target)))?;
             fields.insert("assignee".into(), Value::Object(std::iter::once((key.to_string(), id)).collect()));
             parts.push(format!("assignee {who}"));
         }
         if let Some(sp) = &a.sprint {
-            let list = self.read("fields", self.s.jira_base(), self.jira_path("fields").trim_start_matches(self.s.jira_base()))?;
-            let id = list
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|f| text_of(f, "/schema/custom") == "com.pyxis.greenhopper.jira:gh-sprint")
-                .map(|f| text_of(f, "/id"))
-                .filter(|i| !i.is_empty());
-            let Some(id) = id else {
-                return Ok(refuse(format!("{}: no Sprint field found in this Jira's field list; nothing sent", self.who)));
-            };
+            let id = self.sprint_field()?;
             let value = if sp == "none" { Value::Null } else { Value::from(sp.parse::<u64>().unwrap_or(0)) };
             fields.insert(id, value);
             parts.push(format!("sprint {sp}"));
@@ -1355,6 +1597,17 @@ struct Page {
 fn shown(e: &WriteEndpoint, cloud: bool) -> String {
     let pre = if cloud && e.product == Product::Confluence { "/wiki" } else { "" };
     format!("{} {pre}{}", e.method.name(), if cloud { e.cloud } else { e.dc })
+}
+
+/// True for an issue key: `PROJECT-NUMBER`.
+fn issue_key_shaped(s: &str) -> bool {
+    s.rsplit_once('-')
+        .is_some_and(|(p, n)| project_key_shaped(p) && !n.is_empty() && n.len() <= 12 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True for a Jira project key: a letter, then letters, digits and `_`.
+fn project_key_shaped(s: &str) -> bool {
+    s.len() <= 32 && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// True for the shapes of a Cloud account id (24 hex digits, or `NNN:uuid`).
