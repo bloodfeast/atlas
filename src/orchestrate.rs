@@ -47,6 +47,19 @@ pub const LAUNCH_HOLD_TTL: Duration = Duration::from_secs(3600);
 pub const CLASS_HOLD_TTL: Duration = Duration::from_secs(15);
 /// How much earlier than the process clock a file time may read.
 const FILE_CLOCK_SLACK: Duration = Duration::from_secs(1);
+/// How long [`Agents::running`] trusts an agent it left out as quiet before
+/// looking at its files again (an agent that resumed without a hook telling
+/// atlas is counted again within this).
+const QUIET_RECHECK: Duration = Duration::from_secs(30);
+
+/// Why [`Agents::running`] left an agent out without a file call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quiet {
+    /// Stale or from an earlier process: nothing brings it back but a write.
+    Past,
+    /// Ended by a finish or release record: kept only while that record is.
+    Marked,
+}
 /// `atlas queue release` refuses, without `--force`, an agent that wrote its
 /// transcript or meta file this recently: it may still be alive.
 pub const RELEASE_QUIET: Duration = Duration::from_secs(5 * 60);
@@ -1113,6 +1126,20 @@ pub struct Agents {
     kinds: HashMap<String, Kind>,
     /// When a real finish was seen for each agent.
     finished: HashMap<String, SystemTime>,
+    /// Agents whose meta said `finished: true` when read: the scan leaves
+    /// them out before any file call, so a session folder's cost is its live
+    /// agents' and a finished one is read once per process (#473). A finished
+    /// meta already ended its agent for good in [`Agents::running`].
+    settled: HashSet<String>,
+    /// Agents the last scan left out before the transcript was looked at: idle
+    /// past `stale`, written before the session floor, or released or finished
+    /// at or after their last write. A launch skips them with no file call
+    /// until [`QUIET_RECHECK`] has passed, so admission costs the live
+    /// agents and not a long session's history (#473). A release record that
+    /// is cleared (the agent resumed) brings its agent back at once.
+    quiet: HashMap<String, Quiet>,
+    /// When [`Agents::quiet`] was last emptied.
+    quiet_since: Option<Instant>,
     /// The machine's boot time, where a caller set it ([`Agents::set_dead_evidence`]):
     /// an unfinished agent last written before it died in a reboot (#389).
     boot: Option<SystemTime>,
@@ -1361,6 +1388,9 @@ impl Agents {
             sub_lanes: HashMap::new(),
             kinds: HashMap::new(),
             finished: HashMap::new(),
+            settled: HashSet::new(),
+            quiet: HashMap::new(),
+            quiet_since: None,
             boot: None,
             owner_gone: HashSet::new(),
             dead: Vec::new(),
@@ -1598,6 +1628,7 @@ impl Agents {
     /// Sets when the session whose agents folder is `dir` started
     /// ([`session_start`]): its agents count from then.
     pub fn set_opened(&mut self, dir: &Path, at: SystemTime) {
+        self.quiet.clear();
         self.opened.insert(dir.to_path_buf(), at);
     }
 
@@ -1630,6 +1661,7 @@ impl Agents {
     /// Forgets the finish recorded for an agent that only waits on its own
     /// background work (an interim stop): it counts again at once.
     pub fn unfinished(&mut self, id: &str) {
+        self.quiet.remove(id);
         self.finished.remove(id);
     }
 
@@ -1711,6 +1743,10 @@ impl Agents {
             std::fs::read_to_string(p).ok().and_then(|t| crate::json::parse(&t).ok())
         };
         let mut out = Vec::new();
+        if self.quiet_since.is_none_or(|t| t.elapsed() >= QUIET_RECHECK) {
+            self.quiet.clear();
+            self.quiet_since = Some(Instant::now());
+        }
         self.dead.clear();
         let mut started: Vec<(SystemTime, String, String)> = Vec::new();
         let entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
@@ -1733,6 +1769,14 @@ impl Agents {
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_prefix("agent-").and_then(|n| n.strip_suffix(".meta.json")) else { continue };
+            if self.settled.contains(id) {
+                continue;
+            }
+            match self.quiet.get(id) {
+                Some(Quiet::Past) => continue,
+                Some(Quiet::Marked) if released.contains_key(id) || self.finished.contains_key(id) => continue,
+                _ => {}
+            }
             // The listing's own times (free on Windows); a meta is read only
             // to pair a new agent or to count a live one.
             count_fs(|o| o.stats += 1);
@@ -1757,17 +1801,21 @@ impl Agents {
                 written_since.push(id.to_string());
             }
             if floor.is_some_and(|st| last < st) {
+                self.quiet.insert(id.to_string(), Quiet::Past);
                 continue;
             }
             let idle = now.duration_since(last).unwrap_or_default();
             if idle > s.stale {
+                self.quiet.insert(id.to_string(), Quiet::Past);
                 continue;
             }
             if [self.finished.get(id), released.get(id)].into_iter().flatten().any(|f| *f >= last) {
+                self.quiet.insert(id.to_string(), Quiet::Marked);
                 continue;
             }
             let Some(meta) = meta.or_else(|| read(&e.path())) else { continue };
             if meta.get("finished").and_then(Value::as_bool) == Some(true) {
+                self.settled.insert(id.to_string());
                 continue;
             }
             // An agent that died in a reboot, or with its Claude Code process

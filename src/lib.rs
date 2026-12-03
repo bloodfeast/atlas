@@ -62,6 +62,8 @@ pub mod ideas;
 pub mod index;
 pub mod json;
 pub mod judge_enforce;
+pub mod judge_outcome;
+pub mod judge_vectors;
 pub mod langs;
 pub mod lex;
 pub mod links;

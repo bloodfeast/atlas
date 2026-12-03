@@ -63,9 +63,32 @@ pub const TEST_PANIC_TOOL: &str = "atlas_test_panic";
 /// write its handoff). An event that takes context gets one line saying
 /// so; any other answer is empty (the call passes through).
 pub fn overrun_answer(ev: &HookEvent, limit: std::time::Duration, why: &str) -> String {
+    overrun_answer_with(ev, limit, why, false)
+}
+
+/// [`overrun_answer`] for hook `key` that arrived at `arrived`: an `Agent` or
+/// `Task` launch whose caps the worker has all counted and found under their
+/// limits is admitted with a warning instead of refused ("Admit with a
+/// warning", Brandon 2026-12-02, #473). A launch the worker has not counted
+/// yet is refused: nothing says it is under a cap. The admission is noted,
+/// so the worker keeps the slot it took ([`crate::hook_gate::take_admitted`]).
+pub fn overrun_answer_for(ev: &HookEvent, limit: std::time::Duration, key: &str, arrived: std::time::Instant) -> String {
+    let launch = ev.event == "PreToolUse" && matches!(ev.tool_name.as_str(), "Agent" | "Task");
+    let admit = launch && crate::hook_gate::caps_ok(key);
+    if admit {
+        crate::hook_gate::note_admitted(key);
+    }
+    overrun_answer_with(ev, limit, &crate::hook_gate::why(key, arrived), admit)
+}
+
+fn overrun_answer_with(ev: &HookEvent, limit: std::time::Duration, why: &str, admit: bool) -> String {
     let mut a = HookAnswer::default();
     let ms = limit.as_millis();
-    if overrun_denies(ev) {
+    if admit {
+        a.context = format!(
+            "atlas: gate check past its budget ({ms} ms; slow: {why}); this launch went ahead because every cap counted is under its limit"
+        );
+    } else if overrun_denies(ev) {
         a.deny = Some(format!("{GATE_OVERRUN} ({ms} ms; slow: {why}); refused, retry the call"));
     } else if gated(ev) {
         a.context = format!("{GATE_SKIPPED} ({ms} ms; slow: {why}); this call went ahead unchecked, and the next one is checked again");
@@ -668,7 +691,13 @@ struct Unsettled {
 /// The Binding compiler a server sets ([`crate::binding::compile`], BO-1):
 /// the block's text, or nothing when the lane has nothing to bind.
 pub fn binding_compiler() -> BindingFn {
-    Box::new(|store, brief, lane| Ok(crate::binding::compile(store, brief, lane)?.map(|b| b.text).unwrap_or_default()))
+    binding_compiler_as(true)
+}
+
+/// [`binding_compiler`] with `recall.richer_binding` (see
+/// [`crate::binding::compile_as`]).
+pub fn binding_compiler_as(richer: bool) -> BindingFn {
+    Box::new(move |store, brief, lane| Ok(crate::binding::compile_as(store, brief, lane, richer)?.map(|b| b.text).unwrap_or_default()))
 }
 
 /// The lane a brief's Binding block is compiled for: its `Lane:` line, else
@@ -1053,6 +1082,10 @@ pub struct Hooks {
     unsettled: HashMap<String, Unsettled>,
     /// Each subagent's run: its lane, start and the lanes it wrote under.
     agent_lane: HashMap<String, AgentRun>,
+    /// Stops whose outcome write skipped on a held log lock, with their facts:
+    /// retried at the next stop (a missing row at most [`OUTCOME_RETRIES`] times, a skip at most [`crate::judge_outcome::SKIP_RETRIES`] times). In
+    /// memory only: a server restart loses them, and that row stays owed.
+    outcome_skipped: Vec<(String, crate::judge_outcome::Facts, u8)>,
     /// Running agents the restart point found no launch entry for: not
     /// scanned for again (#306 S1).
     launch_unknown: HashSet<String>,
@@ -1080,6 +1113,8 @@ pub struct Hooks {
     /// were read: a SubagentStart reads them twice, and each read is the
     /// whole lane status query (#349).
     lane_names: std::sync::Mutex<Option<StampedNames>>,
+    /// Brief vectors encoded off the hook path (see [`crate::judge_vectors`]).
+    brief_vectors: Arc<crate::judge_vectors::VectorCache>,
     /// Files an Edit or Write changed, re-indexed by [Hooks::after].
     edited: Vec<String>,
     /// Per subagent: its compactions and the cards given for them (#295).
@@ -1193,6 +1228,9 @@ pub fn repo_tag(meta: &str, tree: Option<&crate::memory::tree::TreeSpec>) -> Opt
 /// source files through (given by the server, which knows the vaults).
 pub type StoreOpener = Box<dyn Fn() -> Result<crate::store::Store> + Send>;
 
+/// How many later stops retry a stop whose log row was not there.
+const OUTCOME_RETRIES: u8 = 3;
+
 /// Appends one dogfood log row; a write error is reported and changes no
 /// decision.
 fn write_judge_row(log: &Path, row: &str) {
@@ -1260,6 +1298,7 @@ impl Hooks {
             unsettled: HashMap::new(),
             binding: None,
             agent_lane: HashMap::new(),
+            outcome_skipped: Vec::new(),
             launch_unknown: HashSet::new(),
             launch_scans: 0,
             report_sent_back: HashSet::new(),
@@ -1275,6 +1314,7 @@ impl Hooks {
             offer: None,
             records: None,
             lane_names: std::sync::Mutex::new(None),
+            brief_vectors: Arc::default(),
             edited: Vec::new(),
             agent_compact: HashMap::new(),
             transcripts: Vec::new(),
@@ -1708,7 +1748,7 @@ impl Hooks {
     /// fire the route's own path.
     pub fn serve_setup(&mut self) {
         self.set_unattended(true);
-        self.set_binding(Some(binding_compiler()));
+        self.set_binding(Some(binding_compiler_as(self.settings.recall.richer_binding)));
     }
 
     /// Turns on SessionStart's question about unapproved C++ databases
@@ -1764,6 +1804,32 @@ impl Hooks {
         let _ = self.store.lanes();
         if let Err(e) = self.refresh_vectors() {
             eprintln!("atlas recall vectors: {e}");
+        }
+    }
+
+    /// Whether a write to `file` is worth encoding ahead: a brief file, with
+    /// the enforced judge scoring by the head (the only reader of the kept
+    /// vectors), in the long-lived server (a command hook's thread would die
+    /// with its process).
+    fn prescore_wanted(&self, file: &str) -> bool {
+        let j = &self.settings.orchestrate.judge;
+        let name = file.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_uppercase();
+        let head = j.classifier.enabled && j.classifier.source == crate::taskjudge::ScoreSource::Head;
+        name.starts_with("BRIEF") && name.ends_with(".MD") && head && j.mode == crate::taskjudge::JudgeMode::Enforced && !self.command_hook
+    }
+
+    /// A brief file just written: its input vector is encoded on a
+    /// background thread, so the launch that names it finds it kept and its
+    /// gate does not run the encoder inside the hook's budget.
+    fn prescore_brief(&mut self, file: &str) {
+        if !self.prescore_wanted(file) {
+            return;
+        }
+        self.load_model();
+        if let Some(sem) = self.sem.as_ref() {
+            if crate::taskjudge::encoder_fits(&sem.model).is_ok() {
+                let _ = crate::judge_vectors::prescore(&self.brief_vectors, &sem.model, Path::new(file));
+            }
         }
     }
 
@@ -2188,6 +2254,7 @@ impl Hooks {
                 }
                 if a.deny.is_none() && (ev.tool_name == "Agent" || ev.tool_name == "Task") && self.settings.orchestrate.judge.mode == crate::taskjudge::JudgeMode::Enforced {
                     let brief = if ev.tool_prompt.is_empty() { ev.tool_input.get("prompt").and_then(Value::as_str).unwrap_or("") } else { &ev.tool_prompt };
+                    self.budget.mark("enforce");
                     match self.enforce_judge(ev, brief) {
                         Ok(j) => judged = j,
                         Err(t) => a.deny = Some(t),
@@ -2206,6 +2273,7 @@ impl Hooks {
                         brief,
                         store: Some(&self.store),
                     };
+                    self.budget.mark("admit");
                     a.deny = self.orch.admit(&self.settings.orchestrate, &launch, std::time::SystemTime::now(), std::time::Instant::now());
                     let admitted = a.deny.is_none();
                     let kind_refused = self.orch.kind_refused();
@@ -2214,6 +2282,12 @@ impl Hooks {
                         self.orch.release_last();
                     }
                     self.sync_pending();
+                    // Every cap is counted and the launch is under them all:
+                    // past its budget from here, it is admitted with a warning.
+                    if a.deny.is_none() {
+                        crate::hook_gate::caps_counted();
+                    }
+                    self.budget.mark("launch_judge");
                     let enforced = self.settings.orchestrate.judge.mode == crate::taskjudge::JudgeMode::Enforced;
                     let scored = if a.deny.is_none() && !enforced && self.settings.orchestrate.judge.classifier.enabled {
                         self.classify_launch(ev, brief, &mut a)
@@ -2229,12 +2303,19 @@ impl Hooks {
                     if let Some((kind, j)) = judged.take().filter(|_| a.deny.is_none()) {
                         self.judge_admitted(ev, brief, kind, &j, &mut a);
                     }
+                    self.budget.mark("ledger");
                     if a.deny.is_none() {
                         crate::worktree_ledger::hook(&self.store, &self.settings, ev, brief);
                     }
                 }
                 if a.deny.is_none() && ev.tool_name == "SendMessage" {
                     self.resume_gate(ev, &mut a);
+                    // An allowed resume: the agent counts again from its next
+                    // write, so the skip list and the finish it was left out
+                    // on (memory and store) are dropped (#476).
+                    if a.deny.is_none() {
+                        self.resumed(ev);
+                    }
                 }
                 if a.deny.is_none() && matches!(ev.tool_name.as_str(), "Bash" | "PowerShell") {
                     self.review_gate(ev, &mut a);
@@ -2335,6 +2416,7 @@ impl Hooks {
                 let waiting = ev.background_tasks.as_array().is_some_and(|t| !t.is_empty());
                 if a.block.is_none() && !waiting {
                     self.file_finish(&ev.agent_id);
+                    self.score_outcome(ev);
                     self.agent_compact.remove(&ev.agent_id);
                 }
             }
@@ -2350,6 +2432,7 @@ impl Hooks {
                     if !f.is_empty() && !self.edited.iter().any(|x| x == f) {
                         self.edited.push(f.to_string());
                     }
+                    self.prescore_brief(f);
                 }
                 match self.router.post_tool_use(ev) {
                     Ok(Some(u)) => a.updated_output = Some(u),
@@ -3539,6 +3622,101 @@ impl Hooks {
             || (!transcript.is_empty() && crate::orchestrate::subagents_dir(transcript).join(format!("agent-{bare}.meta.json")).is_file())
     }
 
+    /// Scores the dogfood log row of agent `ev.agent_id` at its real finish:
+    /// gates, PR, early stop, tokens and cost, then the PR events filed so far
+    /// ([`crate::judge_outcome`]). Best effort: a failure is reported and
+    /// changes nothing else.
+    fn score_outcome(&mut self, ev: &HookEvent) {
+        let Some(log) = self.settings.orchestrate.judge.log.clone() else { return };
+        if !log.is_file() {
+            return;
+        }
+        // The facts come from what this agent itself filed (its own keys, read
+        // from its transcript), never from a sibling's entries in its lane.
+        let transcript = std::fs::read_to_string(subagent_transcript(&ev.transcript_path, &ev.agent_id));
+        let transcript_missing = transcript.is_err();
+        let transcript = transcript.unwrap_or_default();
+        let store = &self.store;
+        let lookup = |k: &str| {
+            let h = store.head(k).ok().flatten().filter(|h| h.status == "active")?;
+            Some(crate::judge_outcome::Entry { sub: if h.kind == "handoff" { "handoff".into() } else { h.sub }, title: h.title, meta: h.meta, body: h.body })
+        };
+        let mut facts = crate::judge_outcome::facts_for_agent(&transcript, &lookup);
+        facts.transcript_missing = transcript_missing;
+        facts.early_stop |= ev.last_message.trim_start().starts_with("HANDOFF ");
+        if let Some((tokens, usd)) = crate::judge_outcome::spend(&transcript, ev.agent_id.strip_prefix("agent-").unwrap_or(&ev.agent_id)) {
+            facts.tokens = Some(tokens);
+            facts.cost_usd = Some(usd);
+        }
+        // Stops skipped earlier on a held lock go first.
+        let mut todo = std::mem::take(&mut self.outcome_skipped);
+        todo.push((ev.agent_id.clone(), facts, 0));
+        let mut skipped = false;
+        for (id, f, tries) in todo {
+            if skipped {
+                self.outcome_skipped.push((id, f, tries));
+                continue;
+            }
+            match crate::judge_outcome::apply_stop(&log, &id, &f) {
+                // No row yet (its launch row or agent id may still be on its
+                // way): keep the facts for a few later stops.
+                Ok(crate::judge_outcome::Applied::NoRow) if tries < OUTCOME_RETRIES => self.outcome_skipped.push((id, f, tries + 1)),
+                Ok(crate::judge_outcome::Applied::NoRow) => eprintln!("atlas judge outcome: no log row for agent {id}; left alone"),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("atlas judge outcome {}: {e}", log.display());
+                    // A held lock or a refused rename: skip, keep the facts
+                    // for a later stop, and do not wait again in this one.
+                    skipped = e.kind() == std::io::ErrorKind::TimedOut;
+                    if skipped {
+                        // Bounded: a rename refused for good must not be
+                        // retried (and waited on) at every later stop.
+                        match crate::judge_outcome::next_skip_try(tries) {
+                            Some(t) => self.outcome_skipped.push((id, f, t)),
+                            None => eprintln!("atlas judge outcome: agent {id} skipped {tries} times; dropped, its row stays owed"),
+                        }
+                    }
+                }
+            }
+        }
+        if !skipped {
+            self.sweep_pr_events(&log);
+        }
+    }
+
+    /// Gives the log's rows the review and merge facts the store holds: a
+    /// journal `review` entry (meta `pr:`, `verdict:`) and a merged-PR note.
+    fn sweep_pr_events(&self, log: &Path) {
+        use crate::judge_outcome::{Pr, PrEvent};
+        let pr_of = |meta: &str| {
+            let n = crate::queue::meta_value(meta, "pr")?;
+            let repo = crate::queue::meta_value(meta, "repo").and_then(|r| r.rsplit('/').next()).unwrap_or("");
+            let n = if n.contains('#') || repo.is_empty() { n.to_string() } else { format!("{repo}#{n}") };
+            Pr::parse(&n)
+        };
+        // Only rows still owed a review or merge, only entries since the
+        // oldest of them; no owed row, no read of the store at all.
+        let Some(since) = crate::judge_outcome::oldest_owed(log) else { return };
+        let mut events = Vec::new();
+        if let Ok(hs) = self.store.active_entries_no_body("review") {
+            for h in hs.into_iter().filter(|h| h.time >= since) {
+                if let (Some(pr), Some(v)) = (pr_of(&h.meta), crate::queue::meta_value(&h.meta, "verdict")) {
+                    events.push(PrEvent { key: h.key, pr, verdict: Some(v.to_string()) });
+                }
+            }
+        }
+        if let Ok(hs) = self.store.entries_with_line_no_body("note", "verdict: merged") {
+            for h in hs.into_iter().filter(|h| h.time >= since) {
+                if let Some(pr) = pr_of(&h.meta) {
+                    events.push(PrEvent { key: h.key, pr, verdict: None });
+                }
+            }
+        }
+        if let Err(e) = crate::judge_outcome::apply_events(log, &events) {
+            eprintln!("atlas judge outcome {}: {e}", log.display());
+        }
+    }
+
     /// Files agent `id`'s real finish, now: in memory for this process and in
     /// the store for every other one (best effort: on a full disk only this
     /// process knows).
@@ -3766,15 +3944,30 @@ impl Hooks {
         // A launch that names no brief is not scored, so no encoder loads.
         if s.source == crate::taskjudge::ScoreSource::Head && crate::taskjudge::names_brief_for(&crate::taskjudge::strip_judge(brief), kind)
         {
+            self.budget.mark("enforce.model");
             self.load_model();
         }
-        let mut sem = self.sem.as_mut();
+        self.budget.mark("enforce.score");
+        let sem = self.sem.as_ref();
+        let kept = self.brief_vectors.clone();
+        let deadline = self.budget.deadline();
         let scored = crate::taskjudge::classify_with(&s, brief, kind, cache.as_deref(), &mut |text| {
-            let sem = sem.as_deref_mut().ok_or_else(|| "no encoder is loaded (semantic.model)".to_string())?;
+            let sem = sem.ok_or_else(|| "no encoder is loaded (semantic.model)".to_string())?;
             let m = sem.model.clone();
             crate::taskjudge::encoder_fits(&m)?;
-            Ok(crate::taskjudge::input_vector(&m, text, &mut sem.scratch))
+            // Encoded already when the brief was written (prescore_brief).
+            // Waited for only as long as the hook's budget allows: a slower
+            // encode goes on in the background and the retry finds it, so
+            // the one worker is never held past the budget (#473).
+            let (model, owned) = (m.clone(), text.to_string());
+            kept.vector_within(text, deadline.saturating_duration_since(std::time::Instant::now()), move || {
+                crate::taskjudge::input_vector(&model, &owned, &mut Default::default())
+            })
+            .ok_or_else(|| {
+                "the brief is still being scored and the gate's budget ran out; it is kept for the retry: retry the call".to_string()
+            })
         });
+        self.budget.mark("enforce.decide");
         let ask = crate::judge_enforce::ask(brief);
         // A launch the classifier could not score is denied with the reason;
         // a Brandon-named or speculative one is admitted at its pair and
@@ -4585,6 +4778,20 @@ bytes: {}", report.len()),
         }
     }
 
+    /// An allowed SendMessage resumes its target: drop it from the
+    /// admission skip list and undo the finish it was left out on.
+    fn resumed(&mut self, ev: &HookEvent) {
+        let to = ev.tool_input.get("to").and_then(Value::as_str).unwrap_or("").trim();
+        let id = to.strip_prefix("agent-").unwrap_or(to);
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return;
+        }
+        self.orch.unfinished(id);
+        if let Err(e) = crate::orchestrate::clear_finish(&self.store, id) {
+            eprintln!("atlas agent cap: release record of {id}: {e}");
+        }
+    }
+
     /// A SendMessage to an agent: refused past the agent's hard limit
     /// (mode `enforced`), and past its handoff point the sender is told to
     /// send a wrap-up only. An agent named rather than given by id, or
@@ -4976,3 +5183,7 @@ mod gc_phase_tests;
 #[cfg(test)]
 #[path = "hooks_lane_cache_tests.rs"]
 mod lane_cache_tests;
+
+#[cfg(test)]
+#[path = "hooks_gate_speed_tests.rs"]
+mod gate_speed_tests;

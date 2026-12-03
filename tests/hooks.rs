@@ -3891,6 +3891,50 @@ Build alpha.";
     assert_eq!(a.start(&mut h, "x").context, want);
 }
 
+/// `recall.richer_binding` (journal:ATLAS-V03:0548), on by default: the
+/// server's compiler tags the handoff line with what it replaces; off, a
+/// start is given the Binding without the tag, as it was.
+#[test]
+fn richer_binding_is_read_from_the_config_and_off_drops_the_tag() {
+    let t = Temp::new("rb-switch");
+    let read = |v: &str| {
+        let c = atlas::config::Config::parse(&format!(r#"{{"recall": {{"richer_binding": {v}}}}}"#), t.path()).unwrap();
+        c.recall.unwrap().richer_binding
+    };
+    assert_eq!((read("true"), read("false")), (Some(true), Some(false)));
+    assert!(settings(t.path()).recall.richer_binding, "on by default");
+    let brief = "Lane: ALPHA\nBuild alpha.";
+    for richer in [true, false] {
+        let t = Temp::new(if richer { "rb-switch-on" } else { "rb-switch-off" });
+        let mut s = context_settings(t.path(), SubagentContext::Binding);
+        let mut store = MemoryStore::open(&s.store).unwrap();
+        let mut w = store.writer().unwrap();
+        for n in 1..=3u32 {
+            let title = format!("Alpha exporter pass {n}: the temp-file writer is pushed and its gates are green, the PR is next");
+            let time = Some(format!("2026-01-{n:02}T10:00:00.000Z"));
+            let d = Draft {
+                title,
+                body: "State.".into(),
+                reason: "hook test".into(),
+                author: "t".into(),
+                client: "t".into(),
+                time,
+                ..Draft::default()
+            };
+            w.create(&format!("handoff:ALPHA:{n:03}"), "handoff", "", "ALPHA", &d, None).unwrap();
+        }
+        w.commit().unwrap();
+        let want = atlas::binding::compile_as(&store, brief, "ALPHA", richer).unwrap().unwrap().text;
+        assert_eq!(want.contains("[replaces handoff:ALPHA:002 and 1 earlier]"), richer, "{want}");
+        s.recall.richer_binding = richer;
+        let a = Agents::new(t.path());
+        let mut h = Hooks::open(s).unwrap();
+        h.serve_setup();
+        a.launch(&mut h, "tA", brief);
+        assert_eq!(a.start(&mut h, "x").context, want, "richer {richer}");
+    }
+}
+
 /// A PR review lands while a session lives: the next main-session event
 /// that reaches the model carries one line, without the review text; the
 /// same event again, or a subagent's, carries none.

@@ -74,6 +74,8 @@ pub const THREADS: &[&str] = &[
     "atlas-hook-log",
     "atlas-code-index",
     "atlas-embed",
+    "atlas-prescore",
+    "atlas-gate-encode",
     "atlas-rec-embed",
     "atlas-grammar",
     "atlas-calibrate",

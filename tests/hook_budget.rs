@@ -575,3 +575,34 @@ fn a_command_session_start_waits_its_longer_budget() {
     assert!(out.status.success(), "{stdout}");
     assert!(!stdout.contains("hook time budget"), "{stdout}");
 }
+
+/// #473, "Admit with a warning" (Brandon 2026-12-02): past its budget a
+/// launch whose caps the worker has all counted, under their limits, goes
+/// ahead with a warning; one not counted yet is refused, and a resume or a
+/// merge is refused whatever was counted.
+#[test]
+fn an_overrun_launch_is_admitted_only_when_every_cap_was_counted_under_its_limit() {
+    let _turn = atlas::hook_gate::serial();
+    let limit = Duration::from_millis(3_000);
+    let now = std::time::Instant::now();
+    let pre = |tool: &str| HookEvent { event: "PreToolUse".into(), tool_name: tool.into(), ..HookEvent::default() };
+    let launch = pre("Agent");
+    // The worker is on the launch, in the gates, with no cap counted yet.
+    atlas::hook_gate::begin("k473", "PreToolUse Agent");
+    atlas::hook_gate::phase("admit");
+    let a = atlas::hooks::overrun_answer_for(&launch, limit, "k473", now);
+    assert!(a.contains("\"permissionDecision\":\"deny\"") && a.contains(atlas::hooks::GATE_OVERRUN), "{a}");
+    assert!(!atlas::hook_gate::take_admitted("k473"));
+    // Every cap counted and under its limit: admitted with a warning, and the
+    // worker is told to keep the slot it took.
+    atlas::hook_gate::caps_counted();
+    let a = atlas::hooks::overrun_answer_for(&launch, limit, "k473", now);
+    assert!(!a.contains("deny") && a.contains("every cap counted is under its limit") && a.contains("slow: phase admit"), "{a}");
+    assert!(atlas::hook_gate::take_admitted("k473"));
+    // A resume is refused even then, and another hook's counted caps are not this one's.
+    let a = atlas::hooks::overrun_answer_for(&pre("SendMessage"), limit, "k473", now);
+    assert!(a.contains("\"permissionDecision\":\"deny\""), "{a}");
+    let a = atlas::hooks::overrun_answer_for(&launch, limit, "other", now);
+    assert!(a.contains("\"permissionDecision\":\"deny\""), "{a}");
+    atlas::hook_gate::end();
+}

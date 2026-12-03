@@ -86,6 +86,9 @@ pub const MAX_RANGE: u64 = 12;
 pub const LINE_CHARS: usize = 160;
 /// The hex digits of a version's sha a line carries.
 const SHA_CHARS: usize = 12;
+/// The least of its title a handoff line keeps to carry its `[replaces
+/// ...]` tag; a title that cannot keep this many keeps the plain line.
+pub const TAG_TITLE_CHARS: usize = 12;
 
 /// A compiled block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -148,6 +151,26 @@ pub fn compile(store: &MemoryStore, brief: &str, lane: &str) -> Result<Option<Bi
 ///
 /// [`crate::Error::Db`].
 pub fn compile_with(store: &MemoryStore, brief: &str, lane: &str, rank: &dyn Rank) -> Result<Option<Binding>> {
+    compile_with_as(store, brief, lane, rank, true)
+}
+
+/// [`compile`] with `recall.richer_binding`: `richer` tags the handoff line
+/// with the handoffs it replaces (the default); off gives the Binding as it
+/// was before that tag, byte for byte.
+///
+/// # Errors
+///
+/// [`crate::Error::Db`].
+pub fn compile_as(store: &MemoryStore, brief: &str, lane: &str, richer: bool) -> Result<Option<Binding>> {
+    compile_with_as(store, brief, lane, &Recency, richer)
+}
+
+/// [`compile_with`] with `recall.richer_binding` (see [`compile_as`]).
+///
+/// # Errors
+///
+/// [`crate::Error::Db`].
+pub fn compile_with_as(store: &MemoryStore, brief: &str, lane: &str, rank: &dyn Rank, richer: bool) -> Result<Option<Binding>> {
     // The brief may write its lane in another case: bind the stored one.
     let lane = &stored_lane(store, lane)?;
     let declared = declared(store, brief)?;
@@ -186,7 +209,22 @@ pub fn compile_with(store: &MemoryStore, brief: &str, lane: &str, rank: &dyn Ran
     let cue = lane_words(&declaring(brief, &compact::key_prefixes(store)?));
     let lanes = other_lanes(store, lane, &shown_named, &named, &cue)?;
 
-    let handoff_line = handoff.filter(|h| !named.contains(&h.key)).map(|h| (h, line("handoff: ", h, &crate::hooks::pointer_title(h), &[])));
+    // The tag takes its room from the title: the line is no longer than it
+    // was without it, so the Binding costs no more.
+    let handoff_line = handoff.filter(|h| !named.contains(&h.key)).map(|h| {
+        let title = crate::hooks::pointer_title(h);
+        let plain = line("handoff: ", h, &title, &[]);
+        if !richer {
+            return (h, plain);
+        }
+        let tags = replaced_handoffs(&all, h);
+        let max = plain.chars().count() - 1;
+        // A title that cannot keep TAG_TITLE_CHARS beside the tag keeps the
+        // plain line, so the tag never cuts it to a few characters.
+        let kept = cut(&one_line(&title), title_room("handoff: ", h, &tags, max));
+        let fits = !tags.is_empty() && kept.trim_end_matches("...").chars().count() >= TAG_TITLE_CHARS;
+        (h, if fits { line_within("handoff: ", h, &title, &tags, max) } else { plain })
+    });
     let decision_lines: Vec<(usize, String)> =
         order.iter().map(|&i| (i, line("- ", &decisions[i].0, &ruling_text(&decisions[i].0), &decisions[i].1))).collect();
 
@@ -731,6 +769,20 @@ fn decisions(store: &MemoryStore, lane: &str, all: &[Head], named: &HashSet<Stri
     Ok(out)
 }
 
+/// The tag on the lane's newest handoff naming what it replaces: the
+/// handoff before it, `and N earlier` when there are more. A reader asked
+/// about an older handoff's state then finds the one that holds now
+/// (RICHER-BINDING, journal:ATLAS-V03:0526).
+fn replaced_handoffs(all: &[Head], newest: &Head) -> Vec<String> {
+    let mut older: Vec<&Head> = all.iter().filter(|h| h.kind == "handoff" && h.key != newest.key && h.time <= newest.time).collect();
+    older.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.key.cmp(&a.key)));
+    match older.as_slice() {
+        [] => Vec::new(),
+        [one] => vec![format!("replaces {}", one.key)],
+        [first, rest @ ..] => vec![format!("replaces {} and {} earlier", first.key, rest.len())],
+    }
+}
+
 /// Sorts by time, newest first, then by key.
 fn newest_first<T>(v: &mut [T], head: impl Fn(&T) -> &Head) {
     v.sort_by(|a, b| {
@@ -777,11 +829,24 @@ fn one_line(s: &str) -> String {
 /// One line, `<lead><key>@<sha12>: <text>[ [tag]...]`, the text cut to
 /// keep it within [`LINE_CHARS`]; the lead, ref and tags are never cut.
 fn line(lead: &str, h: &Head, text: &str, tags: &[String]) -> String {
+    line_within(lead, h, text, tags, LINE_CHARS)
+}
+
+/// [`line`] within `max` characters (the newline aside).
+fn line_within(lead: &str, h: &Head, text: &str, tags: &[String], max: usize) -> String {
     let sha = h.sha.get(..SHA_CHARS).unwrap_or(&h.sha);
     let head = format!("{lead}{}@{sha}: ", h.key);
     let tail: String = tags.iter().map(|t| format!(" [{t}]")).collect();
-    let room = LINE_CHARS.saturating_sub(head.chars().count() + tail.chars().count());
-    format!("{head}{}{tail}\n", cut(&one_line(text), room))
+    format!("{head}{}{tail}\n", cut(&one_line(text), title_room(lead, h, tags, max)))
+}
+
+/// The characters a [`line_within`] line leaves its text (an elided text
+/// keeps three fewer, for the `...`).
+fn title_room(lead: &str, h: &Head, tags: &[String], max: usize) -> usize {
+    let sha = h.sha.get(..SHA_CHARS).unwrap_or(&h.sha);
+    let head = lead.chars().count() + h.key.chars().count() + 1 + sha.chars().count() + 2;
+    let tail: usize = tags.iter().map(|t| t.chars().count() + 3).sum();
+    max.saturating_sub(head + tail)
 }
 
 /// `text` within `room` characters, ending `...` when cut.

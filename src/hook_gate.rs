@@ -240,42 +240,123 @@ struct Now {
     phase_at: Instant,
     /// The thread that began it: another thread (the re-indexer) names no phase.
     thread: std::thread::ThreadId,
+    /// A launch's caps are counted and all under their limits (see
+    /// [`caps_counted`]).
+    caps_ok: bool,
 }
 
-static NOW: Mutex<Option<Now>> = Mutex::new(None);
+/// One record per worker thread: a server runs one hook worker, but a
+/// process can run several servers (the test binary does), and one worker's
+/// begin or end must not replace or clear another's record (its counted caps
+/// would be lost, and its launch refused past the budget as still queued).
+static NOW: Mutex<Vec<Now>> = Mutex::new(Vec::new());
+
+/// The calling thread's record, if it began one.
+fn mine(n: &mut [Now]) -> Option<&mut Now> {
+    let me = std::thread::current().id();
+    n.iter_mut().find(|n| n.thread == me)
+}
+
+/// Hook ids a watchdog answered by admitting the launch (see
+/// [`crate::hooks::overrun_answer_for`]); the worker keeps what it admitted.
+static ADMITTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The worker's launch has been counted against every cap and is under all
+/// of them: past its budget it may be admitted with a warning.
+pub fn caps_counted() {
+    if let Ok(mut n) = NOW.lock() {
+        if let Some(n) = mine(&mut n) {
+            n.caps_ok = true;
+        }
+    }
+}
+
+/// Whether hook `id` is a launch whose caps are all counted and under their
+/// limits ([`caps_counted`]).
+pub fn caps_ok(id: &str) -> bool {
+    NOW.lock().ok().is_some_and(|n| n.iter().any(|n| n.id == id && n.caps_ok))
+}
+
+/// A watchdog answered hook `id` by admitting its launch.
+pub fn note_admitted(id: &str) {
+    if let Ok(mut a) = ADMITTED.lock() {
+        a.push(id.to_string());
+    }
+}
+
+/// Whether hook `id` was answered by an admission past its budget (taken).
+pub fn take_admitted(id: &str) -> bool {
+    ADMITTED.lock().ok().is_some_and(|mut a| a.iter().position(|k| k == id).map(|i| a.remove(i)).is_some())
+}
 
 /// The worker starts on hook `id` (`what`: its event and tool).
 pub fn begin(id: &str, what: &str) {
     if let Ok(mut n) = NOW.lock() {
-        *n = Some(Now { id: id.to_string(), what: what.to_string(), phase: "start", phase_at: Instant::now(), thread: std::thread::current().id() });
+        let me = std::thread::current().id();
+        n.retain(|n| n.thread != me);
+        n.push(Now { id: id.to_string(), what: what.to_string(), phase: "start", phase_at: Instant::now(), thread: me, caps_ok: false });
     }
 }
 
 /// The worker's event enters phase `name` (the budget calls it).
 pub fn phase(name: &'static str) {
     if let Ok(mut n) = NOW.lock() {
-        if let Some(n) = n.as_mut().filter(|n| n.thread == std::thread::current().id()) {
+        if let Some(n) = mine(&mut n) {
             n.phase = name;
             n.phase_at = Instant::now();
         }
     }
 }
 
+/// Held by a test that drives the process-wide gate state ([`begin`], [`caps_ok`]):
+/// tests run in threads, so those take turns; dropping it ends the event.
+#[doc(hidden)]
+pub struct Serial(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        end();
+    }
+}
+
+/// Takes the turn ([`Serial`]).
+#[doc(hidden)]
+pub fn serial() -> Serial {
+    static TURN: Mutex<()> = Mutex::new(());
+    Serial(TURN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Ends the calling thread's event ([`end`]) when dropped, a panic's unwind
+/// included: a worker that dies leaves no record behind.
+pub struct EndOnDrop;
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        end();
+    }
+}
+
 /// The worker is done with its event.
 pub fn end() {
     if let Ok(mut n) = NOW.lock() {
-        *n = None;
+        let me = std::thread::current().id();
+        n.retain(|n| n.thread != me);
     }
 }
 
 /// Why hook `id`, which arrived at `arrived`, is not answered yet: the
 /// phase it is in and for how long, else its wait in the queue and what the
-/// worker is on meanwhile. Times in ms.
+/// worker is on meanwhile (the latest begun, if a process runs several
+/// workers). Times in ms.
 pub fn why(id: &str, arrived: Instant) -> String {
+    let n = NOW.lock().ok();
+    why_of(n.as_ref().and_then(|n| n.iter().find(|n| n.id == id).or(n.last())), id, arrived)
+}
+
+fn why_of(now_on: Option<&Now>, id: &str, arrived: Instant) -> String {
     let now = Instant::now();
     let ms = |t: Instant| now.saturating_duration_since(t).as_millis();
-    let n = NOW.lock().ok();
-    match n.as_ref().and_then(|n| n.as_ref()) {
+    match now_on {
         Some(n) if n.id == id => format!("phase {} {} ms", n.phase, ms(n.phase_at)),
         Some(n) => format!("queue {} ms, behind {} in phase {} for {} ms", ms(arrived), n.what, n.phase, ms(n.phase_at)),
         None => format!("queue {} ms", ms(arrived)),
@@ -295,12 +376,20 @@ mod tests {
     /// (the re-indexer) names is ignored.
     #[test]
     fn after_phase_is_named() {
-        begin("7:after", "after Write");
-        phase("after/memtree");
-        std::thread::spawn(|| phase("elsewhere")).join().unwrap();
-        let w = why("8", Instant::now());
-        end();
+        // On a value of its own: the process-wide state is shared with the
+        // server tests' workers, which run in other threads.
+        let on = Now {
+            id: "7:after".into(),
+            what: "after Write".into(),
+            phase: "after/memtree",
+            phase_at: Instant::now(),
+            thread: std::thread::current().id(),
+            caps_ok: false,
+        };
+        let w = why_of(Some(&on), "8", Instant::now());
         assert!(w.contains("behind after Write in phase after/memtree"), "{w}");
+        assert!(why_of(Some(&on), "7:after", Instant::now()).starts_with("phase after/memtree"));
+        assert!(why_of(None, "8", Instant::now()).starts_with("queue "));
     }
 
     #[test]
@@ -329,5 +418,64 @@ mod tests {
         log(&conn, &a).unwrap();
         assert_eq!(logged(&conn, "").unwrap(), vec![a]);
         assert!(logged(&Connection::open_in_memory().unwrap(), "").unwrap().is_empty(), "no table is no rows");
+    }
+
+    /// Two hook workers in one process (two servers, as the test binary runs
+    /// them): one starting and ending its own hook leaves the other's record
+    /// alone, so the other's counted caps still admit its launch past the
+    /// budget and its reason still names its phase.
+    #[test]
+    fn a_worker_keeps_its_record_while_another_begins_and_ends() {
+        let id = "gate-test-worker-a";
+        begin(id, "PreToolUse Agent");
+        phase("admit");
+        caps_counted();
+        std::thread::spawn(|| {
+            begin("gate-test-worker-b", "PreToolUse Read");
+            caps_counted();
+            end();
+        })
+        .join()
+        .unwrap();
+        let (ok, w) = (caps_ok(id), why(id, Instant::now()));
+        end();
+        assert!(ok, "the other worker cleared this one's counted caps");
+        assert!(w.starts_with("phase admit"), "{w}");
+        assert!(!caps_ok(id) && !caps_ok("gate-test-worker-b"), "an ended worker keeps no record");
+    }
+
+    /// Two servers in one process both read a hook with JSON-RPC id 1: one
+    /// server's counted caps do not admit the other's launch.
+    #[test]
+    fn a_servers_counted_caps_do_not_admit_anothers_same_rpc_id() {
+        use crate::hook_socket::{rpc_scope, Reply};
+        let (a, b) = (rpc_scope(), rpc_scope());
+        let id = Reply::Rpc(crate::json!(1));
+        let (ka, kb) = (id.key(&a), id.key(&b));
+        std::thread::spawn(move || {
+            begin(&ka, "PreToolUse Agent");
+            caps_counted();
+            let (mine, other) = (caps_ok(&ka), caps_ok(&kb));
+            end();
+            assert!(mine, "the server's own launch is admitted");
+            assert!(!other, "another server's hook with the same id was admitted");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A worker that panics leaves no record behind ([`EndOnDrop`]).
+    #[test]
+    fn a_panicking_worker_leaves_no_record() {
+        let id = "gate-test-worker-panics";
+        let died = std::thread::spawn(move || {
+            let _record = EndOnDrop;
+            begin(id, "PreToolUse Agent");
+            caps_counted();
+            panic!("worker dies");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(!caps_ok(id), "a dead worker's record stayed");
     }
 }

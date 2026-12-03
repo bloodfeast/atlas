@@ -3700,8 +3700,140 @@ mod cap_slots;
 #[path = "orchestrate/dead_slots.rs"]
 mod dead_slots;
 
+#[path = "orchestrate/resume_counts.rs"]
+mod resume_counts;
+
 #[path = "orchestrate/slot_numbers.rs"]
 mod slot_numbers;
 
 #[path = "orchestrate/model_limits.rs"]
 mod model_limits;
+
+/// #473: a session that ran 2000 agents, all finished, costs a launch's
+/// admission what a quiet session does. After the first admit has read them,
+/// a probe makes a handful of file calls, not four thousand (red before:
+/// every finished meta was listed, read once and its two times looked up on
+/// every launch, so the gate grew with the session's history).
+#[test]
+fn admit_with_2000_finished_agents_does_not_scan_them_again() {
+    use atlas::orchestrate::{fs_ops, Agents, Launch};
+    use std::time::{Duration, Instant, SystemTime};
+    let o = atlas::orchestrate::resolve(
+        Some(&OrchestrateSpec {
+            enabled: Some(true),
+            kinds: vec![(Kind::Builder, KindSpec { max: Some(6), ..Default::default() })],
+            ..Default::default()
+        }),
+        None,
+        None,
+        |k| (k == atlas::orchestrate::LIMIT_ENV).then(|| "1000".to_string()),
+    );
+    let input = json!({"description": "d", "subagent_type": "general-purpose"});
+    let t = Temp::new("orch-admit-2000-finished");
+    let s = Session::new(t.path());
+    for i in 0..2000 {
+        s.agent(&format!("f{i:04}"), "general-purpose", &format!("t{i:04}"), "Kind: builder\nBuild it.", 1000, true);
+    }
+    // One live agent, which still counts.
+    s.agent("live", "general-purpose", "t-live", "Kind: builder\nBuild it.", 1000, false);
+    let tp = s.tp();
+    // Started well before the files were written, so none is left out as an
+    // earlier process's agent however long writing them took.
+    let mut agents = Agents::new(Some(SystemTime::now() - Duration::from_secs(3600)));
+    let probe = |agents: &mut Agents, id: &str| {
+        let l = Launch { transcript: &tp, tool_use_id: id, input: &input, brief: "Kind: builder\nBuild more.", store: None };
+        let before = fs_ops();
+        let r = agents.admit(&o, &l, SystemTime::now(), Instant::now());
+        let after = fs_ops();
+        agents.release_last();
+        println!("admit {id}: {} reads, {} stats", after.reads - before.reads, after.stats - before.stats);
+        (r, after.reads - before.reads, after.stats - before.stats)
+    };
+    let (first, reads1, _) = probe(&mut agents, "p1");
+    assert!(first.is_none() && reads1 >= 1900, "the first admit reads the metas: {reads1}");
+    let (second, reads, stats) = probe(&mut agents, "p2");
+    assert!(second.is_none());
+    assert!(reads <= 4 && stats <= 16, "a later admit looked at {reads} metas, {stats} file times");
+    // The live agent is still counted: six more fill the kind's six slots.
+    for i in 0..5 {
+        let l = Launch { transcript: &tp, tool_use_id: &format!("n{i}"), input: &input, brief: "Kind: builder\nBuild more.", store: None };
+        assert!(agents.admit(&o, &l, SystemTime::now(), Instant::now()).is_none(), "{i}");
+    }
+    let l = Launch { transcript: &tp, tool_use_id: "n5", input: &input, brief: "Kind: builder\nBuild more.", store: None };
+    assert!(agents.admit(&o, &l, SystemTime::now(), Instant::now()).is_some(), "the live agent holds a slot");
+}
+
+/// #473: a launch counts as under every cap only when the gate admitted it;
+/// one the caps refuse in time never reads as counted-and-under, so an
+/// overrun cannot admit it.
+#[test]
+fn only_an_admitted_launch_is_marked_as_under_every_cap() {
+    let _turn = atlas::hook_gate::serial();
+    let t = Temp::new("orch-caps-counted");
+    let s = Session::new(t.path());
+    let one = KindSpec { max: Some(1), ..Default::default() };
+    let o = OrchestrateSpec { enabled: Some(true), kinds: vec![(Kind::Builder, one)], ..Default::default() };
+    let mut h = Hooks::open(settings(t.path(), &o, &[])).unwrap();
+    h.set_command_hook();
+    atlas::hook_gate::begin("k-admitted", "PreToolUse Agent");
+    let a = launch(&mut h, &s, "t1", "general-purpose", "Kind: builder\nLane: A-1\nUses: none\n\nBuild it.");
+    assert!(a.deny.is_none(), "{a:?}");
+    assert!(atlas::hook_gate::caps_ok("k-admitted"), "admitted under every cap");
+    // The first is pending and holds the one builder slot: the second is refused.
+    atlas::hook_gate::begin("k-refused", "PreToolUse Agent");
+    let a = launch(&mut h, &s, "t2", "general-purpose", "Kind: builder\nLane: B-1\nUses: none\n\nBuild it too.");
+    assert!(a.deny.is_some(), "{a:?}");
+    assert!(!atlas::hook_gate::caps_ok("k-refused"), "refused at a cap, never marked");
+    atlas::hook_gate::end();
+}
+
+/// #473 follow-up: agents ended by a release record (SubagentStop), or idle
+/// past `stale`, cost a later launch no file call (red before: each cost a
+/// transcript time and a meta time per launch, because only a meta that said
+/// `finished` was set aside, and the fixture without a store hid it).
+#[test]
+fn released_and_stale_agents_cost_a_later_admit_no_file_call() {
+    use atlas::orchestrate::{fs_ops, record_finish, Agents, Launch};
+    use std::time::{Duration, Instant, SystemTime};
+    let o = atlas::orchestrate::resolve(
+        Some(&OrchestrateSpec {
+            enabled: Some(true),
+            kinds: vec![(Kind::Builder, KindSpec { max: Some(6), ..Default::default() })],
+            ..Default::default()
+        }),
+        None,
+        None,
+        |k| (k == atlas::orchestrate::LIMIT_ENV).then(|| "1000".to_string()),
+    );
+    let input = json!({"description": "d", "subagent_type": "general-purpose"});
+    // `released`: the agents have release records; else they only went idle
+    // past `stale` (the admits run three days on).
+    for released in [true, false] {
+        let t = Temp::new(if released { "orch-admit-released" } else { "orch-admit-stale" });
+        let s = Session::new(t.path());
+        let m = atlas::memory::MemoryStore::open(&t.path().join("memory.sqlite")).unwrap();
+        for i in 0..300 {
+            let id = format!("a{i:03}");
+            s.agent(&id, "general-purpose", &format!("t{i:03}"), "Kind: builder\nBuild it.", 1000, false);
+            if released {
+                record_finish(&m, &id, SystemTime::now() + Duration::from_secs(60)).unwrap();
+            }
+        }
+        let tp = s.tp();
+        let mut agents = Agents::new(Some(SystemTime::now() - Duration::from_secs(3600)));
+        let now = if released { SystemTime::now() } else { SystemTime::now() + Duration::from_secs(3 * 86_400) };
+        let mut probe = |id: &str| {
+            let l = Launch { transcript: &tp, tool_use_id: id, input: &input, brief: "Kind: builder\nBuild more.", store: Some(&m) };
+            let before = fs_ops();
+            let r = agents.admit(&o, &l, now, Instant::now());
+            let after = fs_ops();
+            agents.release_last();
+            (r, after.reads - before.reads, after.stats - before.stats)
+        };
+        let (first, _, stats1) = probe("p1");
+        assert!(first.is_none() && stats1 >= 300, "released={released}: the first admit looks at them: {stats1}");
+        let (second, reads, stats) = probe("p2");
+        assert!(second.is_none());
+        assert!(reads <= 4 && stats <= 16, "released={released}: a later admit looked at {reads} metas, {stats} file times");
+    }
+}

@@ -979,6 +979,22 @@ pub fn fill_agent(log: &Path, tool_use_id: &str, agent_id: &str) -> std::io::Res
     if tool_use_id.is_empty() || agent_id.is_empty() {
         return Ok(false);
     }
+    // A bounded wait: past it the fill is held and lands at the next locked
+    // write, never lost.
+    let _lock = match crate::judge_outcome::lock_and_drain(log) {
+        Ok(g) => g,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!("atlas judge log {}: {e}; agent id held", log.display());
+            crate::judge_outcome::hold(log, &format!("F\t{tool_use_id}\t{agent_id}"))?;
+            return Ok(true);
+        }
+        Err(e) => return Err(e),
+    };
+    fill_in(log, tool_use_id, agent_id)
+}
+
+/// [`fill_agent`] without the lock: the caller holds it.
+pub(crate) fn fill_in(log: &Path, tool_use_id: &str, agent_id: &str) -> std::io::Result<bool> {
     let Ok(text) = std::fs::read_to_string(log) else { return Ok(false) };
     let from = format!("\"agent_id\":null,\"tool_use_id\":{}", json::to_string(tool_use_id));
     if !text.contains(&from) {
