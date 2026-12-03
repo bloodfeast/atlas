@@ -51,6 +51,10 @@ pub struct RecallSettings {
     pub rules: super::rules::Mode,
     /// What a subagent is given at its start (`recall.subagent_context`).
     pub subagent_context: SubagentContext,
+    /// `recall.richer_binding`: whether the Binding's handoff line names
+    /// the handoffs it replaces ([`crate::binding::compile_as`]). On by
+    /// default (journal:ATLAS-V03:0548); off gives the Binding as it was.
+    pub richer_binding: bool,
     /// The bytes the one lane view a main-session prompt gets may take;
     /// every other lane the prompt names is one [`super::recall::lane_head`]
     /// line. 0 (the default) is today's: each named lane's view whole, up to
@@ -382,6 +386,7 @@ impl Settings {
                 pointer_anchors: r.pointer_anchors.unwrap_or(DEFAULT_POINTER_ANCHORS),
                 rules: super::rules::Mode::of(m.rules),
                 subagent_context: r.subagent_context.unwrap_or_default(),
+                richer_binding: r.richer_binding.unwrap_or(true),
                 main_lane_bytes: r.main_lane_bytes.unwrap_or(0),
                 select: {
                     let d = super::select::Select::default();

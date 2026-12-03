@@ -102,6 +102,8 @@ mod pull_eval;
 mod rules_eval;
 mod memory_tree;
 mod pack_embedder;
+mod lane_arms;
+mod lane_cache_eval;
 mod lanes_eval;
 mod report_eval;
 mod restore_clipped;
@@ -125,7 +127,7 @@ mod version;
 mod wiki;
 mod write_cost;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: cargo xtask calibrate-baseline --config CONFIG --transcripts DIR --before TIME [--handoff RE] [--project NAME] [--skip TEXT ...] [--keep-duplicates] [--audit FILE]
@@ -152,6 +154,7 @@ const USAGE: &str = "usage: cargo xtask calibrate-baseline --config CONFIG --tra
        cargo xtask digest-eval --cases FILE [--rows] [--show ID ...] [--gate ROWS]
        cargo xtask report-eval --cases FILE [--rows] [--show ID ...] [--gate ROWS] [--budget BYTES]
        cargo xtask lanes-eval --corpus DIR [--rows] [--bar] [--gate ROWS]
+       cargo xtask lane-cache-eval --store FILE --lanes L,L --out DIR [--write] [--rules today|live|off] [--arm a|b[-PART]|c|d|d-scope|e|h0|hL|hLT|hSLT|bind-hSLT|expected-only --url URL [--tag T] [--limit N] [--config FILE]] [--backfill [--backfill-live]] [--score] [--cost]
        cargo xtask clipped --store FILE
        cargo xtask restore-clipped --store FILE --from JSON
        cargo xtask resume-eval --store FILE --transcript PATH --now TIME --questions FILE [--source clear|startup] [--max-tokens N] [--rows]
@@ -179,6 +182,7 @@ fn main() -> ExitCode {
         "digest-eval" => digest_eval(args),
         "report-eval" => report_eval(args),
         "lanes-eval" => lanes_eval(args),
+        "lane-cache-eval" => lane_cache_eval(args),
         "clipped" => clipped(args),
         "restore-clipped" => restore_clipped(args),
         "resume-eval" => resume_eval(args),
@@ -555,6 +559,57 @@ fn lanes_eval(args: Vec<String>) -> Result<(), String> {
     }
 }
 
+fn lane_cache_eval(args: Vec<String>) -> Result<(), String> {
+    let mut o = lane_cache_eval::Opts::default();
+    let mut rules = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().ok_or_else(|| format!("{a} needs a value\n{USAGE}"));
+        match a.as_str() {
+            "--store" => o.store = PathBuf::from(val()?),
+            "--lanes" => o.lanes = val()?.split(',').map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+            "--out" => o.out = PathBuf::from(val()?),
+            "--write" => o.write = true,
+            "--arm" => o.arm = Some(val()?),
+            "--url" => o.url = val()?,
+            "--tag" => o.tag = val()?,
+            "--config" => o.config = PathBuf::from(val()?),
+            "--rules" => {
+                rules = Some(match val()?.as_str() {
+                    "today" => atlas::memory::rules::Mode::Today,
+                    "live" => atlas::memory::rules::Mode::Live,
+                    "off" => atlas::memory::rules::Mode::Off,
+                    _ => return Err(format!("--rules: today, live or off\n{USAGE}")),
+                });
+            }
+            "--backfill" => o.backfill = true,
+            "--backfill-live" => o.backfill_live = true,
+            "--limit" => o.limit = val()?.parse().map_err(|_| format!("--limit: a number\n{USAGE}"))?,
+            "--score" => o.score = true,
+            "--cost" => o.cost = true,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if o.store.as_os_str().is_empty() || o.lanes.is_empty() || o.out.as_os_str().is_empty() {
+        return Err(USAGE.into());
+    }
+    o.rules = eval_rules(rules, &o.config)?;
+    lane_cache_eval::run(&o)
+}
+
+/// The `memory.rules` mode the lane cache eval builds hits in: `--rules`,
+/// else the `--config`'s, else Today.
+fn eval_rules(flag: Option<atlas::memory::rules::Mode>, config: &Path) -> Result<atlas::memory::rules::Mode, String> {
+    match flag {
+        Some(m) => Ok(m),
+        None if config.as_os_str().is_empty() => Ok(atlas::memory::rules::Mode::Today),
+        None => {
+            let c = atlas::config::Config::load(config).map_err(|e| format!("{}: {e}", config.display()))?;
+            Ok(atlas::memory::rules::Mode::of(c.memory.and_then(|m| m.rules)))
+        }
+    }
+}
+
 fn report_eval(args: Vec<String>) -> Result<(), String> {
     let mut o = report_eval::Opts::default();
     let mut it = args.into_iter();
@@ -581,6 +636,26 @@ fn report_eval(args: Vec<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_eval_rules_default_comes_from_the_config_and_the_flag_wins() {
+        use atlas::memory::rules::Mode;
+        let dir = std::env::temp_dir().join(format!("lce-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = |name: &str, rules: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!(r#"{{"db": "flat.sqlite", "watch": false, "memory": {{"rules": {rules}}}}}"#)).unwrap();
+            p
+        };
+        let (live, off, today) = (cfg("live.json", "true"), cfg("off.json", "\"off\""), cfg("today.json", "false"));
+        assert_eq!(super::eval_rules(None, std::path::Path::new("")).unwrap(), Mode::Today);
+        assert_eq!(super::eval_rules(None, &live).unwrap(), Mode::Live);
+        assert_eq!(super::eval_rules(None, &off).unwrap(), Mode::Off);
+        assert_eq!(super::eval_rules(None, &today).unwrap(), Mode::Today);
+        assert_eq!(super::eval_rules(Some(Mode::Off), &live).unwrap(), Mode::Off);
+        assert!(super::eval_rules(None, &dir.join("missing.json")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn calibration_needs_a_named_project() {
         let dir = std::env::temp_dir();

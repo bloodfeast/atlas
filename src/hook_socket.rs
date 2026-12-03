@@ -77,13 +77,23 @@ pub enum Reply {
 }
 
 impl Reply {
-    /// The key [`crate::hook_gate`] names this hook by.
-    pub fn key(&self) -> String {
+    /// The key [`crate::hook_gate`] names this hook by; a JSON-RPC id is
+    /// prefixed by its server's `scope` ([`rpc_scope`]).
+    pub fn key(&self, scope: &str) -> String {
         match self {
-            Reply::Rpc(id) => id.to_string(),
+            Reply::Rpc(id) => format!("{scope}{id}"),
             Reply::Socket(key, _) => key.clone(),
         }
     }
+}
+
+/// A prefix for one server's [`Reply::Rpc`] keys. JSON-RPC ids repeat across
+/// servers, and the gate's records are process-wide: a process can run
+/// several servers (the test binary does), and one server's counted caps
+/// must not admit another's launch with the same id.
+pub fn rpc_scope() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("rpc{}:", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
 }
 
 /// A socket hook's answer, given by the worker or, once its deadline has
@@ -332,7 +342,10 @@ pub fn listen(
     let queue: Queue = Arc::new(Mutex::new(Some(tx)));
     let q = queue.clone();
     let accepting = std::thread::Builder::new().name("atlas-hook-socket".into()).spawn(move || {
-        let mut n: u64 = 0;
+        // Keys are unique in the process, not per listener: the gate's
+        // records (`crate::hook_gate`) are process-wide, and a process can
+        // run several servers (the test binary does).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let live = Arc::new(AtomicUsize::new(0));
         loop {
             let Some(conn) = next_conn(|| acceptor.accept(), &halted_in) else { return };
@@ -340,7 +353,7 @@ pub fn listen(
                 live.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
-            n += 1;
+            let n = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
             let (q, a, peer, counted) = (q.clone(), announcer.clone(), peer.clone(), live.clone());
             let key = format!("sock:{n}");
             let spawned = std::thread::Builder::new().name("atlas-hook-conn".into()).spawn(move || {
@@ -400,7 +413,7 @@ fn serve_one(mut conn: impl Conn, key: String, queue: &Queue, announcer: &crate:
     announcer.hook(&args);
     let text = answer.wait(deadline(&ev.event, arrived, budget, grace)).unwrap_or_else(|| {
         let limit = crate::hook_budget::for_event(budget.unwrap_or(MAX_BUDGET), &ev.event).min(MAX_BUDGET);
-        crate::hooks::overrun_answer(&ev, limit, &crate::hook_gate::why(&key, arrived))
+        crate::hooks::overrun_answer_for(&ev, limit, &key, arrived)
     });
     let _ = write_frame(&mut conn, text.as_bytes());
 }

@@ -1228,8 +1228,8 @@ fn run() -> Result<ExitCode, String> {
                     // (Claude Code waits for the process, not only its answer).
                     let mut done = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if !*done {
-                        let why = atlas::hook_gate::why("command", atlas::hook_budget::process_start());
-                        print!("{}", to_client(atlas::hooks::overrun_answer(&overrun, limit, &why)));
+                        let answer = atlas::hooks::overrun_answer_for(&overrun, limit, "command", atlas::hook_budget::process_start());
+                        print!("{}", to_client(answer));
                         *done = true;
                     }
                     let _ = std::io::Write::flush(&mut std::io::stdout());

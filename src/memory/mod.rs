@@ -29,6 +29,7 @@ use crate::json::{self, Value};
 pub mod archive;
 pub mod check;
 pub mod export;
+pub mod facts;
 pub mod import;
 pub mod recall;
 pub mod rules;

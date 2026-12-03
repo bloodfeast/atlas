@@ -381,7 +381,10 @@ pub fn serve_with_hooks_every(
     // Each hook's answer is due by its budget from when it was read: the
     // watchdog answers one the worker has not, and the worker's late answer
     // is dropped (a hook waits behind the one before it).
-    let watch = hooks.as_ref().filter(|_| crate::hook_budget::enforced()).map(|s| Watchdog::start(s.hook_budget, out.clone()));
+    // This server's prefix for the gate's keys of its JSON-RPC hooks.
+    let scope = crate::hook_socket::rpc_scope();
+    let watch =
+        hooks.as_ref().filter(|_| crate::hook_budget::enforced()).map(|s| Watchdog::start(s.hook_budget, out.clone(), scope.clone()));
     let watch_reader = watch.as_ref().map(|w| (w.pending.clone(), w.limit));
     let budget = hooks.as_ref().filter(|_| crate::hook_budget::enforced()).map(|s| s.hook_budget);
     let (hook_tx, hook_worker) = match hooks {
@@ -398,6 +401,9 @@ pub fn serve_with_hooks_every(
             // runs much of atlas on this thread, and an overflow aborts the
             // whole server with no panic line (public #15).
             let worker = std::thread::Builder::new().name("atlas-hooks".into()).stack_size(HOOK_STACK).spawn(move || {
+                // A panic past the per-hook guard ends the thread: its gate
+                // record goes with it, not left to name a dead worker.
+                let _record = crate::hook_gate::EndOnDrop;
                 let mut hooks: Option<crate::hooks::Hooks> = None;
                 let mut index = index;
                 // Why the last open failed: a store too new for this binary is
@@ -498,8 +504,7 @@ pub fn serve_with_hooks_every(
                         Reply::Socket(_, a) => a.late(),
                     };
                     let stale = crate::hooks::gated(&ev) && answered;
-                    crate::hook_gate::begin(&reply.key(), format!("{} {}", ev.event, ev.tool_name).trim_end());
-                    let key = reply.key();
+                    let key = reply.key(&scope);
                     crate::hook_gate::begin(&key, format!("{} {}", ev.event, ev.tool_name).trim_end());
                     #[cfg(test)]
                     if !stale && ev.tool_name == tests::SLOW_TOOL {
@@ -541,7 +546,15 @@ pub fn serve_with_hooks_every(
                             h.answer_won(&ev);
                         }
                     }
-                    if let Some(h) = hooks.as_mut().filter(|_| !won && !stale) {
+                    // The watchdog admitted the launch past its budget (every
+                    // cap counted and under its limit): its slot stays.
+                    let admitted_late = !won && !stale && crate::hook_gate::take_admitted(&key);
+                    if admitted_late {
+                        if let Some(h) = hooks.as_mut() {
+                            h.answer_won(&ev);
+                        }
+                    }
+                    if let Some(h) = hooks.as_mut().filter(|_| !won && !stale && !admitted_late) {
                         // Refused by the watchdog, or given up on by its
                         // socket's connection: what this answer let in is undone.
                         h.answer_lost(&ev);
@@ -552,6 +565,7 @@ pub fn serve_with_hooks_every(
                         let outcome = match won {
                             true if text.contains("\"permissionDecision\":\"deny\"") || text.contains("\"decision\":\"block\"") => Outcome::Deny,
                             true => Outcome::Pass,
+                            false if admitted_late => Outcome::OverrunOpen,
                             false if crate::hooks::overrun_denies(&ev) => Outcome::OverrunDeny,
                             false if crate::hooks::gated(&ev) => Outcome::OverrunOpen,
                             false => Outcome::Overrun,
@@ -726,7 +740,8 @@ struct Watchdog {
 pub(crate) const WATCH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Watchdog {
-    fn start<W: Write + Send + 'static>(limit: std::time::Duration, out: std::sync::Arc<std::sync::Mutex<W>>) -> Watchdog {
+    /// `scope`: the server's prefix for the gate's keys ([`crate::hook_socket::rpc_scope`]).
+    fn start<W: Write + Send + 'static>(limit: std::time::Duration, out: std::sync::Arc<std::sync::Mutex<W>>, scope: String) -> Watchdog {
         use std::sync::atomic::Ordering;
         let pending: Pending = Default::default();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -741,8 +756,10 @@ impl Watchdog {
                     if let Ok(mut m) = p.lock() {
                         m.retain(|key, w| {
                             if w.deadline + WATCH_GRACE <= now {
-                                let why = crate::hook_gate::why(key, w.arrived);
-                                due.push((w.id.clone(), crate::hooks::overrun_answer(&w.ev, w.limit, &why)));
+                                due.push((
+                                    w.id.clone(),
+                                    crate::hooks::overrun_answer_for(&w.ev, w.limit, &format!("{scope}{key}"), w.arrived),
+                                ));
                                 false
                             } else {
                                 next = next.min(w.deadline + WATCH_GRACE);
@@ -1033,15 +1050,16 @@ mod tests {
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (g, s) = (got.clone(), sock.clone());
         let step = move || {
-            // Admitted, then held past its deadline: its connection refuses it.
+            // Admitted, then held past its deadline: its caps were counted and
+            // under their limit, so the overrun admits it with a warning (#473).
             let (s1, l1) = (s.clone(), launch(HOLD_ID));
             let first = std::thread::spawn(move || ask_socket(&s1, &l1));
             reached.recv().unwrap();
             let first = first.join().unwrap();
             release.send(()).unwrap();
-            // Worked after the held one's answer was lost: its slot is free.
+            // The admitted one keeps its slot (the worker does not undo it):
+            // over the cap of one, the worker's own refusal.
             let second = ask_socket(&s, &launch("second"));
-            // Over the cap of one: the worker's own refusal.
             let third = ask_socket(&s, &launch("third"));
             *g.lock().unwrap() = vec![first, second, third];
         };
@@ -1050,8 +1068,11 @@ mod tests {
             .unwrap();
         let got = got.lock().unwrap().clone();
         let [first, second, third] = got.as_slice() else { panic!("{got:?}") };
-        assert!(first.contains("\"permissionDecision\":\"deny\"") && first.contains(crate::hooks::GATE_OVERRUN), "{first}");
-        assert!(!second.contains("deny"), "the late launch held the builder slot: {second}");
+        assert!(!first.contains("deny") && first.contains("every cap counted is under its limit"), "{first}");
+        assert!(
+            second.contains("\"permissionDecision\":\"deny\"") && !second.contains(crate::hooks::GATE_OVERRUN),
+            "the late launch held the builder slot: {second}"
+        );
         assert!(third.contains("\"permissionDecision\":\"deny\"") && !third.contains(crate::hooks::GATE_OVERRUN), "{third}");
         assert!(!sock.exists(), "the stopped server left its socket");
         // Nor does a pipe (Windows) take a connection once it stopped.

@@ -104,7 +104,8 @@ that text ([[Memory and rule files]]).
 - `orchestrate.resources`: the example's `{"gpu": 1, "compile": 1}` are the defaults. Size them to your
   machine: setup writes 1 GPU slot and compile slots from the hardware threads ([[Configuration reference]]).
 - `recall.subagent_context: "binding"` gives a subagent only the records its brief names and its lane's newest
-  handoff and decisions. The default is `"recall"`.
+  handoff and decisions. The default is `"recall"`. `recall.richer_binding` (on by default) tags that handoff
+  with the handoffs it replaces; `false` drops the tag.
 - `orchestrate.kinds`: at most 6 builders, 4 reviewers and 2 research agents at once; each is told to hand off
   from 285,000 context tokens (`handoff`), and past 500,000 (`limit`) every tool but `handoff` is denied
   ([[Orchestration]]).

@@ -297,6 +297,7 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `recall.pointer_anchors`
 - `recall.prompt_pointers`
 - `recall.query_tokens`
+- `recall.richer_binding`
 - `recall.select`
 - `recall.select.dup_cos`
 - `recall.select.dup_overlap`

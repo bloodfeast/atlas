@@ -3686,6 +3686,22 @@ fn wide_root_lines(config: Option<&Path>) -> Vec<String> {
     out
 }
 
+/// The doctor's line for a `hooks.budget_ms` above the most a hook's budget
+/// may be ([`crate::hook_budget::MAX_MS`], Claude Code's shortest hook
+/// timeout in the shipped hooks): the server runs with the clamped value.
+pub(crate) fn budget_clamp_line(budget_ms: Option<u64>) -> Option<String> {
+    let ms = budget_ms.filter(|ms| *ms > crate::hook_budget::MAX_MS)?;
+    let max = crate::hook_budget::MAX_MS;
+    Some(format!(
+        "hooks: hooks.budget_ms is {ms}, above the most a hook's budget may be; atlas uses {max} ms (Claude Code's shortest hook timeout)"
+    ))
+}
+
+fn budget_lines(config: Option<&Path>) -> Vec<String> {
+    let loaded = config.filter(|c| c.is_file()).and_then(|c| crate::config::Config::load(c).ok());
+    budget_clamp_line(loaded.and_then(|c| c.hooks).and_then(|h| h.budget_ms)).into_iter().collect()
+}
+
 /// The doctor's code index lines ([`crate::lsp::doctor_lines`]): what
 /// indexes each language of the configured code roots, or why it is
 /// scanned. No failure: a scanned language is still indexed.
@@ -3776,6 +3792,9 @@ pub fn doctor_cli(args: &[String], config: Option<&Path>) -> Result<ExitCode, St
     for line in wide_root_lines(config) {
         println!("{line}");
     }
+    for line in budget_lines(config) {
+        println!("{line}");
+    }
     for line in code_lines(config) {
         println!("{line}");
     }
@@ -3814,6 +3833,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_doctor_names_a_clamped_hook_budget() {
+        assert_eq!(budget_clamp_line(None), None);
+        assert_eq!(budget_clamp_line(Some(crate::hook_budget::MAX_MS)), None);
+        let l = budget_clamp_line(Some(20_000)).unwrap();
+        assert!(l.contains("20000") && l.contains("atlas uses 10000 ms"), "{l}");
+    }
 
     #[test]
     fn the_project_answer_picks_by_number_or_name_and_anything_else_cancels() {

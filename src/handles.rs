@@ -542,7 +542,7 @@ impl Handles {
     /// [`Error::Db`] from SQLite.
     pub fn list(&self, limit: usize) -> Result<Vec<Row>> {
         let ids: Vec<String> = {
-            let mut st = self.conn.prepare("SELECT id FROM handles ORDER BY last_used DESC, id LIMIT ?1")?;
+            let mut st = self.conn.prepare("SELECT id FROM handles ORDER BY last_used DESC, rowid DESC LIMIT ?1")?;
             let v = st.query_map([limit as i64], |r| r.get(0))?.collect::<std::result::Result<Vec<String>, _>>()?;
             v
         };
@@ -559,7 +559,7 @@ impl Handles {
         let cutoff = crate::store::utc(SystemTime::now().checked_sub(self.cfg.max_age).unwrap_or(SystemTime::UNIX_EPOCH));
         let mut gone: Vec<(String, String)> = Vec::new();
         {
-            let mut st = self.conn.prepare("SELECT id, sha, bytes FROM handles ORDER BY last_used DESC, id")?;
+            let mut st = self.conn.prepare("SELECT id, sha, bytes FROM handles ORDER BY last_used DESC, rowid DESC")?;
             let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
             let mut total: u64 = 0;
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1215,6 +1215,24 @@ mod tests {
         assert!(out.starts_with("1\tline 1\n"));
         assert!(out.contains("truncated, "));
         assert!(out.trim_end().ends_with("-100)"));
+    }
+
+    /// Handles stored in one clock tick tie on `last_used`; the listing then
+    /// names the one stored last as the newest, whatever the ids hash to.
+    #[test]
+    fn handles_tied_on_last_used_list_newest_stored_first() {
+        let dir = std::env::temp_dir().join(format!("atlas-handles-tie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Handles::open(&dir.join("index.db"), HandleCfg::default()).unwrap();
+        let ids: Vec<String> = (0..8)
+            .map(|i| h.put(format!("out {i}\n").as_bytes(), &Meta { kind: "run".into(), label: format!("c{i}"), cmd: format!("c{i}"), ..Meta::default() }).unwrap().id)
+            .collect();
+        h.conn.execute("UPDATE handles SET last_used = '2026-01-01T00:00:00Z'", []).unwrap();
+        let want: Vec<String> = ids.iter().rev().cloned().collect();
+        let got: Vec<String> = h.list(8).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(got, want);
+        assert_eq!(h.list(1).unwrap()[0].id, ids[7]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

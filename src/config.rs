@@ -431,6 +431,9 @@ pub struct RecallSpec {
     /// What a subagent is given at its start: `"recall"` (default),
     /// `"binding"` or `"off"`.
     pub subagent_context: Option<crate::memory::settings::SubagentContext>,
+    /// Whether the Binding's handoff line names the handoffs it replaces
+    /// (default true; false gives the Binding as it was before).
+    pub richer_binding: Option<bool>,
     /// The bytes a main-session prompt's one lane view may take (0: no cap).
     pub main_lane_bytes: Option<usize>,
 }
@@ -1321,7 +1324,7 @@ impl Config {
             c.memory = Some(m);
         }
         if let Some(rv) = top.get("recall") {
-            let f = Fields::new("recall", rv, &["budget_tokens", "lane_budget_tokens", "fts_floor", "min_terms", "cos_floor", "cos_alone", "query_tokens", "hybrid_fts_floor", "inject_floor", "session_budget_tokens", "prompt_pointers", "pointer_anchors", "select", "subagent_context", "main_lane_bytes"])?;
+            let f = Fields::new("recall", rv, &["budget_tokens", "lane_budget_tokens", "fts_floor", "min_terms", "cos_floor", "cos_alone", "query_tokens", "hybrid_fts_floor", "inject_floor", "session_budget_tokens", "prompt_pointers", "pointer_anchors", "select", "subagent_context", "richer_binding", "main_lane_bytes"])?;
             let num = |k: &str| -> Result<Option<f64>> {
                 match f.get(k) {
                     None => Ok(None),
@@ -1345,6 +1348,7 @@ impl Config {
                     None => None,
                     Some(v) => Some(crate::memory::settings::SubagentContext::parse(&v).ok_or_else(|| f.bad("subagent_context", "\"recall\", \"binding\" or \"off\""))?),
                 },
+                richer_binding: f.boolean("richer_binding")?,
                 main_lane_bytes: f.uint("main_lane_bytes")?,
                 select: match f.get("select") {
                     None => None,

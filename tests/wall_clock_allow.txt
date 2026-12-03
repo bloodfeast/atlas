@@ -56,6 +56,7 @@
 6 elapsed tests/ideas.rs -- a wall-time bound on work (perf claim); to become a count of work done
 2 sleep tests/ideas.rs -- a sleep or poll used to order threads or processes, or a fake that is slow by sleeping; to become a signal, barrier or injected clock
 1 elapsed tests/orchestrate.rs -- a time printed for the reader; asserts nothing (the admit cost is counted, #373)
+1 sleep tests/orchestrate/resume_counts.rs -- moves a file time past the process clock tick, as the cap tests above; to set it with File::set_modified
 35 sleep tests/orchestrate.rs -- sleeps to move a file time past a clock tick; to set the time explicitly (File::set_modified)
 1 elapsed tests/pr_digest.rs -- a time printed for the reader; asserts nothing
 4 elapsed tests/projects.rs -- a wall-time bound on work (perf claim); to become a count of work done
@@ -75,3 +76,4 @@
 6 elapsed tests/hook_latency.rs -- an ignored measure that prints times (each hook event by mcp_tool, by command hook and through Git Bash); asserts nothing
 1 sleep tests/hook_latency.rs -- an ignored measure: a wait for the server it started to write its marker
 1 timeout tests/hook_latency.rs -- an ignored measure: a bounded wait for the server it started to answer
+3 elapsed tests/judge_outcome_fix.rs -- the lock-budget test times a real file lock against a wall-clock bound, and an ignored measure prints the writer's latency

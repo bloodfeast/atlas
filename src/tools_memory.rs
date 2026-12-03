@@ -818,7 +818,13 @@ impl Server {
                         crate::questions::check_defer(&open_qs, &meta, &refs).map_err(Error::InvalidArgument)?;
                     }
                     let (title, body) = title_and_body(head, rest);
+                    let fact = crate::memory::facts::topic_of_meta(&meta);
                     let r = w.create(&key, "journal", entry, lane, &draft(title, meta, body), None)?;
+                    // `fact: TOPIC`: this entry is the lane's answer on it now.
+                    if let Some(t) = fact {
+                        let h = w.head(&key).map_err(|e| Error::Db(e.to_string()))?;
+                        crate::memory::facts::set(&mut w, lane, &t, &h, &author)?;
+                    }
                     let mut all = refs.clone();
                     if answering {
                         linked = crate::questions::links(&open_qs, lane, text, &refs);

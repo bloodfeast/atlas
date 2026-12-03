@@ -274,15 +274,30 @@ pub fn input_vector(model: &crate::embed::Model, text: &str, s: &mut crate::embe
         chunks.push(&[]);
     }
     let mut sum = vec![0f32; model.dim];
-    let mut one = vec![0f32; model.dim];
-    let mut ids = Vec::with_capacity(window + 2);
-    for c in &chunks {
-        ids.clear();
+    let one_window = |c: &[u32], s: &mut crate::embed::bert::Scratch| {
+        let mut ids = Vec::with_capacity(c.len() + 2);
         ids.push(model.tok.cls);
         ids.extend_from_slice(c);
         ids.push(model.tok.sep);
+        let mut one = vec![0f32; model.dim];
         model.bert.encode(model.isa, &ids, s, &mut one);
-        for (a, b) in sum.iter_mut().zip(&one) {
+        one
+    };
+    // The windows are independent: each runs on its own thread (the first on
+    // this one, with `s`), and their vectors are summed in window order, so
+    // the result is the sequential one to the bit.
+    let ones: Vec<Vec<f32>> = if chunks.len() > 1 {
+        std::thread::scope(|sc| {
+            let rest: Vec<_> = chunks[1..].iter().map(|c| sc.spawn(|| one_window(c, &mut Default::default()))).collect();
+            let mut v = vec![one_window(chunks[0], s)];
+            v.extend(rest.into_iter().map(|h| h.join().expect("window encoder")));
+            v
+        })
+    } else {
+        vec![one_window(chunks[0], s)]
+    };
+    for one in &ones {
+        for (a, b) in sum.iter_mut().zip(one) {
             *a += b;
         }
     }
@@ -894,6 +909,17 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(d)?;
     }
+    // The dogfood log is rewritten in place by the outcome writer: an append
+    // waits for that write, a bounded wait (a hook has a short budget); past
+    // it the row is held and lands at the next locked write, never lost.
+    let _lock = match crate::judge_outcome::lock_and_drain(path) {
+        Ok(g) => g,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut && !line.contains(['\n', '\t']) => {
+            eprintln!("atlas judge log {}: {e}; row held", path.display());
+            return crate::judge_outcome::hold(path, &format!("A\t{line}"));
+        }
+        Err(e) => return Err(e),
+    };
     let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     std::io::Write::write_all(&mut fh, format!("{line}\n").as_bytes())
 }
