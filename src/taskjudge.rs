@@ -384,7 +384,7 @@ pub fn names_brief_for(prompt: &str, kind: &str) -> bool {
 }
 
 /// The cells' kind for a launch: its `Kind:` line (a brief writer is
-/// research), else other. A launch description is never read as a kind, and
+/// [`crate::judge_enforce::BRIEF_WRITER`], which has no cell), else other. A launch description is never read as a kind, and
 /// neither is an Explore or Plan agent without a `Kind:` line: those guesses
 /// held launches that carry no kind to a brief's pick (S4).
 pub fn launch_kind(prompt: &str) -> &'static str {
@@ -392,8 +392,7 @@ pub fn launch_kind(prompt: &str) -> &'static str {
         Some(crate::orchestrate::Kind::Builder) => "builder",
         Some(crate::orchestrate::Kind::Reviewer) => "reviewer",
         Some(crate::orchestrate::Kind::Research) => "research",
-        // The judge has no brief-writer cell; brief writing is design work.
-        Some(crate::orchestrate::Kind::BriefWriter) => "research",
+        Some(crate::orchestrate::Kind::BriefWriter) => crate::judge_enforce::BRIEF_WRITER,
         Some(crate::orchestrate::Kind::None) | None => "other",
     }
 }
@@ -1168,6 +1167,7 @@ mod tests {
         assert!(!names_brief("/compact"), "a slash command");
         assert_eq!(brief_path("Read BRIEF_ONE.md"), None, "not rooted");
         assert_eq!(launch_kind("Kind: reviewer\nRead it."), "reviewer");
+        assert_eq!(launch_kind("Kind: brief writer\nWrite it."), crate::judge_enforce::BRIEF_WRITER);
         assert_eq!(launch_kind("Find the callers."), "other");
         assert_eq!(launch_kind("Do it."), "other");
         // The kind picks among the briefs named (S5).

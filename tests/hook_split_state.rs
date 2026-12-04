@@ -115,6 +115,8 @@ fn settings(dir: &Path, log: &Path) -> Settings {
     use atlas::orchestrate::{Kind, KindSpec, OrchestrateSpec};
     use atlas::taskjudge::{ClassifierSettings, JudgeMode, ScoreSource};
     let mut s = Settings::from_config(None, &dir.join("state").join("index.sqlite")).unwrap();
+    // The Recall answer, whose lane view shows the brief crossed over.
+    s.recall.subagent_context = atlas::memory::settings::SubagentContext::Recall;
     s.snapshot_secs = 0;
     s.recall.fts_floor = 0.0;
     s.recall.hybrid_fts_floor = 0.0;

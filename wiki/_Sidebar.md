@@ -20,6 +20,7 @@
 - [[Memory store and hooks]]
 - [[Memory tree]]
 - [[Memory and rule files]]
+- [[Binding and live recall]]
 - [[Orchestration]]
 - [[Discussions]]
 - [[Project tracking]]

@@ -4,8 +4,11 @@
 //! 1. Stage: every page of the exported tree's `wiki/` (the release's own
 //!    `git archive`, never the working tree), plus the generated pages
 //!    ([`GENERATED`]): `Changelog.md` is CHANGELOG.md without its title.
-//!    A generated page committed under `wiki/` is refused.
-//! 2. Leak check: the staged pages against the denylist, as the export is.
+//!    A generated page committed under `wiki/` is refused. The pictures
+//!    of `wiki/images/` (.svg and .png) are staged at the same path; any
+//!    other file or folder is refused.
+//! 2. Leak check: the staged pages and pictures against the denylist, as
+//!    the export is (an .svg is text, and is read as such).
 //! 3. Clone the wiki remote. GitHub creates a wiki's repository only when
 //!    its first page is made in the web UI; a remote that is not there
 //!    stops the release with that instruction. The release never creates
@@ -46,9 +49,16 @@ pub fn changelog_page(text: &str) -> String {
     format!("{}\n", body.trim_matches('\n'))
 }
 
+/// The one folder of `wiki/`: the pages' pictures, published at the same
+/// relative path (a page shows one with `<img src="images/NAME">`).
+pub const IMAGES: &str = "images";
+/// The picture files `wiki/images/` may hold.
+const IMAGE_EXTS: &[&str] = &[".svg", ".png"];
+
 /// Copies the pages of `src` (Markdown files at its top level; GitHub
-/// wikis are flat) into `out` and writes the generated ones. Returns the
-/// page file names, sorted.
+/// wikis are flat) and its `images/` pictures (.svg and .png, no deeper
+/// folders) into `out` and writes the generated pages. Returns the staged
+/// file names (`images/NAME` for a picture), sorted.
 pub fn stage_pages(src: &Path, changelog: &str, out: &Path) -> R<Vec<String>> {
     let _ = std::fs::remove_dir_all(out);
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -57,7 +67,11 @@ pub fn stage_pages(src: &Path, changelog: &str, out: &Path) -> R<Vec<String>> {
         let e = e.map_err(|e| e.to_string())?;
         let name = e.file_name().to_string_lossy().into_owned();
         if e.file_type().map_err(|e| e.to_string())?.is_dir() {
-            return Err(format!("wiki/{name}: a GitHub wiki is flat; pages go directly under wiki/"));
+            if name != IMAGES {
+                return Err(format!("wiki/{name}: a GitHub wiki is flat; pages go directly under wiki/ and pictures in wiki/{IMAGES}/"));
+            }
+            names.extend(stage_images(&e.path(), &out.join(IMAGES))?);
+            continue;
         }
         let Some(stem) = name.strip_suffix(".md") else {
             return Err(format!("wiki/{name}: only .md pages are published"));
@@ -75,6 +89,41 @@ pub fn stage_pages(src: &Path, changelog: &str, out: &Path) -> R<Vec<String>> {
     names.push("Changelog.md".into());
     names.sort();
     Ok(names)
+}
+
+/// Copies `wiki/images/` into `out`: .svg and .png files only, no folders.
+fn stage_images(src: &Path, out: &Path) -> R<Vec<String>> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = format!("{IMAGES}/{name}");
+        if e.file_type().map_err(|e| e.to_string())?.is_dir() {
+            return Err(format!("wiki/{rel}: wiki/{IMAGES}/ holds no folders"));
+        }
+        if !IMAGE_EXTS.iter().any(|x| name.ends_with(x)) {
+            return Err(format!("wiki/{rel}: only .svg and .png files are published from wiki/{IMAGES}/"));
+        }
+        std::fs::copy(e.path(), out.join(&name)).map_err(|e| format!("wiki/{rel}: {e}"))?;
+        names.push(rel);
+    }
+    Ok(names)
+}
+
+/// Copies every file under `src` into `dst` at the same relative path.
+fn copy_tree(src: &Path, dst: &Path) -> R {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for e in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let to = dst.join(e.file_name());
+        if e.file_type().map_err(|e| e.to_string())?.is_dir() {
+            copy_tree(&e.path(), &to)?;
+        } else {
+            std::fs::copy(e.path(), &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// The public identity commits are made under.
@@ -184,10 +233,7 @@ pub fn prepare(pages: &Path, remote: &str, public_repo: &str, tag: &str, ident: 
     if has_head {
         git(work, &["rm", "-rq", "--ignore-unmatch", "."])?;
     }
-    for e in std::fs::read_dir(pages).map_err(|e| format!("{}: {e}", pages.display()))? {
-        let e = e.map_err(|e| e.to_string())?;
-        std::fs::copy(e.path(), work.join(e.file_name())).map_err(|e| e.to_string())?;
-    }
+    copy_tree(pages, work)?;
     git(work, &["add", "-A", "."])?;
     let staged = git(work, &["status", "--porcelain"])?;
     if staged.trim().is_empty() {
@@ -271,6 +317,87 @@ mod tests {
         std::fs::remove_dir_all(src.join("sub")).unwrap();
         std::fs::remove_file(src.join("Home.md")).unwrap();
         assert!(stage_pages(&src, "", &d.join("out")).unwrap_err().contains("Home.md"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `wiki/images/` holds the pages' pictures: .svg and .png files are
+    /// staged at the same relative path; anything else under wiki/ that is
+    /// not a page is still refused.
+    #[test]
+    fn staging_keeps_images_and_refuses_other_files() {
+        let d = tmp("images");
+        let src = d.join("wiki");
+        std::fs::create_dir_all(src.join("images")).unwrap();
+        std::fs::write(src.join("Home.md"), "home <img src=\"images/chart.svg\" alt=\"a chart\">\n").unwrap();
+        std::fs::write(src.join("images/chart.svg"), "<svg/>\n").unwrap();
+        std::fs::write(src.join("images/photo.png"), [0x89u8, b'P', b'N', b'G']).unwrap();
+        let out = d.join("out");
+        let names = stage_pages(&src, "# Changelog\n", &out).unwrap();
+        assert_eq!(names, ["Changelog.md", "Home.md", "images/chart.svg", "images/photo.png"]);
+        assert_eq!(std::fs::read_to_string(out.join("images/chart.svg")).unwrap(), "<svg/>\n");
+        assert_eq!(std::fs::read(out.join("images/photo.png")).unwrap(), [0x89u8, b'P', b'N', b'G']);
+        let refused = |rel: &str, needle: &str| {
+            let p = src.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x\n").unwrap();
+            let e = stage_pages(&src, "", &out).unwrap_err();
+            assert!(e.contains(needle), "{rel}: {e}");
+            std::fs::remove_file(&p).unwrap();
+        };
+        refused("notes.txt", "only .md pages");
+        refused("chart.svg", "only .md pages");
+        refused("images/notes.txt", "only .svg and .png");
+        refused("images/page.md", "only .svg and .png");
+        refused("media/chart.svg", "flat");
+        // read_dir order is unspecified (alphabetical on NTFS, not on ext4):
+        // a leftover media/ would be refused before images/deeper is reached.
+        std::fs::remove_dir(src.join("media")).unwrap();
+        std::fs::create_dir_all(src.join("images/deeper")).unwrap();
+        assert!(stage_pages(&src, "", &out).unwrap_err().contains("images/deeper"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The staged images reach the wiki repository at their relative path,
+    /// and the leak check walks them as it walks the pages.
+    #[test]
+    fn images_are_published_and_leak_checked() {
+        let d = tmp("pubimg");
+        let bare = d.join("pub.wiki.git");
+        sh(&d, &["init", "-q", "--bare", "-b", "master", bare.to_str().unwrap()]);
+        let src = d.join("wiki");
+        std::fs::create_dir_all(src.join("images")).unwrap();
+        std::fs::write(src.join("Home.md"), "home\n").unwrap();
+        std::fs::write(src.join("images/chart.svg"), "<svg><text>quillfeather</text></svg>\n").unwrap();
+        let pages = d.join("pages");
+        stage_pages(&src, "# Changelog\n", &pages).unwrap();
+        let deny = d.join("deny.txt");
+        std::fs::write(&deny, "quillfeather\n").unwrap();
+        let (_, nfiles, leaks) = crate::release::leak_check(&pages, &deny).unwrap();
+        assert_eq!(nfiles, 3);
+        assert!(leaks.iter().any(|l| l.contains("images/chart.svg")), "{leaks:?}");
+        std::fs::write(src.join("images/chart.svg"), "<svg/>\n").unwrap();
+        stage_pages(&src, "# Changelog\n", &pages).unwrap();
+        let remote = bare.to_string_lossy().replace('\\', "/");
+        let p = prepare(&pages, &remote, "acme/tool", "v1.0.0", &ME, &d.join("work")).unwrap();
+        assert!(p.changed);
+        push(&p).unwrap();
+        let files = sh(&bare, &["ls-tree", "-r", "--name-only", "master"]);
+        assert_eq!(files.lines().collect::<Vec<_>>(), ["Changelog.md", "Home.md", "images/chart.svg"]);
+        assert_eq!(sh(&bare, &["show", "master:images/chart.svg"]), "<svg/>\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The repository's own wiki/ stages, its pictures included.
+    #[test]
+    fn the_repository_wiki_stages_with_its_images() {
+        let d = tmp("own");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let names = stage_pages(&root.join("wiki"), "# Changelog\n", &d.join("out")).unwrap();
+        for e in std::fs::read_dir(root.join("wiki").join(IMAGES)).unwrap() {
+            let rel = format!("{IMAGES}/{}", e.unwrap().file_name().to_string_lossy());
+            assert!(names.contains(&rel) && d.join("out").join(&rel).is_file(), "{rel} not staged: {names:?}");
+        }
+        assert!(names.iter().any(|n| n == "images/reader-binding.svg"), "{names:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

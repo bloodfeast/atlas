@@ -10,9 +10,9 @@ How the store and hooks work in general is in [[Memory store and hooks]]. The ge
 
 | `memory.rules` | Set by | What happens |
 | --- | --- | --- |
-| unset | the default, and `atlas settings off memory-rules` | What your configuration names by hand (`memory_dir`, `intent`) is synced and recalled as it always was. Nothing new is read. |
+| unset | the default, and `atlas settings off memory-rules` | What your configuration names by hand (`memory_dir`, `intent`) is synced and recalled as it always was. Nothing new is read. A `recall {query}` still answers live: a hit on a replaced record is answered by its successor, and a `lane` beside the `query` ranks that lane's records first (see [[Binding and live recall]]). |
 | `true` | `atlas settings set memory-rules true` | The sections below apply. |
-| `false` | `atlas settings set memory-rules false` | The same as unset: what your configuration names by hand is synced and recalled as it always was. (Before v0.5.0, `false` stopped that too; that is now `"off"`.) |
+| `false` | `atlas settings set memory-rules false` | The same as unset for the sync and the hooks: what your configuration names by hand is synced and recalled as it always was. A `recall {query}` answers as it did before live recall: no successor for a replaced hit, and `query` with `lane` gives the lane view. (Before v0.5.0, `false` stopped that too; that is now `"off"`.) |
 | `"off"` | `atlas settings set memory-rules off`, by hand only | More than unset: even what your configuration names by hand stops. Memory folders and rule files stop syncing and leave the sources, and query recall and the prompt hook leave out rule and memory records. **The store is kept**: `recall {key}` still reads every record, and a later `true` picks up where it stopped. The store refuses deletes, so atlas never offers to remove it. |
 
 ## What `true` reads and writes
@@ -38,7 +38,7 @@ There are two relations, because a later ruling often changes only part of an ea
 - **Whole.** The older record becomes `superseded`. A query answers with the record that holds now, following a chain to its end.
 - **In part.** Both stay active and link to each other. A hit on the older record shows the later one first, then the older, each saying which amends which.
 
-A record that matches a query better does not take a ruling's place. A hit holding at least `recall.min_terms` of the query's words on a replaced or linked ruling leads the answer, by query and at the prompt hook, ahead of anything that matches better. A query also keeps the two best other rules and memories holding those words, as pointers if nothing else, past the row limit, the score floor and the byte budget; those two keep their rank, since nothing says they hold over what ranks above them. The prompt hook's gate still decides what it injects, and unset takes none of this.
+A record that matches a query better does not take a ruling's place. A hit holding at least `recall.min_terms` of the query's words on a replaced or linked ruling leads the answer, by query and at the prompt hook, ahead of anything that matches better. A query also keeps the two best other rules and memories holding those words, as pointers if nothing else, past the row limit, the score floor and the byte budget; those two keep their rank, since nothing says they hold over what ranks above them. The prompt hook's gate still decides what it injects, and unset takes none of this at the prompt hook (a `recall {query}` with `memory.rules` unset answers the replaced-hit part live, see [[Binding and live recall]]).
 
 A reversal cannot be guessed safely: one wrong mark hides a live ruling. So:
 

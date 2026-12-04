@@ -189,11 +189,17 @@ pub fn gates_of(text: &str) -> Option<&'static str> {
         w.extend(t[at + w.len()..].chars().take_while(char::is_ascii_alphanumeric));
         let words: Vec<&str> = w.split(|c: char| !c.is_ascii_alphanumeric()).filter(|x| !x.is_empty()).collect();
         let has = |set: &[&str]| words.iter().any(|x| set.contains(x));
+        const GREEN: [&str; 4] = ["pass", "passed", "passes", "green"];
+        // "1 fail (fixed, rerun green)": a failure fixed and then green is no
+        // failure; "fixed" with no green or pass after it still is.
+        let fixed_green = |i: usize| {
+            words[i + 1..].iter().position(|x| *x == "fixed").is_some_and(|f| words[i + 2 + f..].iter().any(|x| GREEN.contains(x)))
+        };
         let failing = words.iter().enumerate().any(|(i, x)| match *x {
-            "red" | "broken" => true,
+            "red" | "broken" => !fixed_green(i),
             "fail" | "failed" | "failing" | "failure" | "failures" => {
                 // "N failed": a count of zero is no failure.
-                i.checked_sub(1).and_then(|j| words[j].parse::<u64>().ok()).is_none_or(|n| n > 0)
+                i.checked_sub(1).and_then(|j| words[j].parse::<u64>().ok()).is_none_or(|n| n > 0) && !fixed_green(i)
             }
             _ => false,
         });
@@ -201,7 +207,7 @@ pub fn gates_of(text: &str) -> Option<&'static str> {
             Some("fail")
         } else if has(&["partial", "skipped"]) {
             Some("partial")
-        } else if has(&["pass", "passed", "passes", "green"]) {
+        } else if has(&GREEN) {
             Some("pass")
         } else {
             found
@@ -484,7 +490,8 @@ pub fn lock_and_drain(log: &Path) -> std::io::Result<crate::fsio::FileLock> {
 }
 
 fn is_work(v: &Value) -> bool {
-    matches!(crate::judge_enforce::row_kind(v), "builder" | "research")
+    // A brief writer's row was a research row before it had its own kind.
+    matches!(crate::judge_enforce::row_kind(v), "builder" | "research" | crate::judge_enforce::BRIEF_WRITER)
 }
 
 /// A row's outcome object, made if null, in the README's field order.

@@ -268,6 +268,9 @@ pub fn thousands(n: u64) -> String {
 pub struct OrchestrateSpec {
     /// Turn the agent caps on (default false).
     pub enabled: Option<bool>,
+    /// Guided nudges and the first-run card (`orchestrate.guided`, default
+    /// true): advisory lines only, never the caps (Q-OR1).
+    pub guided: Option<bool>,
     /// The context window limits scale to (0 or absent: inferred).
     pub window: Option<usize>,
     /// Minutes after which an unfinished agent that wrote nothing is not
@@ -364,6 +367,9 @@ impl KindLimits {
 pub struct OrchSettings {
     /// The agent caps are on.
     pub enabled: bool,
+    /// Guided nudges are on (`orchestrate.guided`, default true): advisory
+    /// lines and a first-run card, never a deny.
+    pub guided: bool,
     /// Claude Code's own concurrent-subagent limit.
     pub claude_limit: usize,
     /// An unfinished agent that wrote nothing for this long is not counted.
@@ -503,6 +509,7 @@ pub fn resolve(
     }
     OrchSettings {
         enabled: o.enabled.unwrap_or(false),
+        guided: o.guided.unwrap_or(true),
         claude_limit,
         stale: Duration::from_secs(o.stale_minutes.unwrap_or(360) as u64 * 60),
         disk_full: Duration::from_secs(o.disk_full_minutes.unwrap_or(10) as u64 * 60),
@@ -1958,6 +1965,27 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ORCHESTRATE-0002: the skill states the guided loop; the design doc
+    /// records `orchestrate.guided`, that it is not the caps, and `atlas brief`.
+    #[test]
+    fn orchestrate_skill_and_design_state_guided_loop() {
+        let skill = include_str!("../skills/orchestrate/SKILL.md");
+        let design = include_str!("../docs/design/orchestrate.md");
+        let lower = skill.to_ascii_lowercase();
+        let at = lower.find("## the guided loop").expect("the skill has a guided loop section");
+        let section = &lower[at..lower[at + 3..].find("\n## ").map_or(lower.len(), |e| at + 3 + e)];
+        for step in ["brief", "judge", "launch", "review", "merge", "orchestrate.guided"] {
+            assert!(section.contains(step), "the skill's loop names {step}");
+        }
+        let settings = &design[design.find("## 3. Settings").unwrap()..design.find("## 4. Failing safe").unwrap()];
+        assert!(settings.contains("`guided`") && settings.contains("default true"), "section 3 documents orchestrate.guided");
+        assert!(settings.contains("never turns the caps on"), "section 3.1 says guided is not the caps (Q-OR1)");
+        assert!(settings.contains("atlas brief --ticket"), "section 3 names atlas brief --ticket");
+        let skill_sec = &design[design.find("## 6. The skill").unwrap()..design.find("## 7. Tests").unwrap()];
+        assert!(skill_sec.contains("guided loop") && skill_sec.contains("first-run card"), "section 6 names the loop and the card");
+        assert!(skill.len() < 13_500, "the skill does not grow past its budget: {}", skill.len());
+    }
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())

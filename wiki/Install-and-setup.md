@@ -174,7 +174,16 @@ An older Claude Code is untested.
 
    A session can keep one atlas server for days, so a running server checks again every hour and stages a
    newer release on disk (one download however many sessions run); it keeps serving the old one until you
-   run `/mcp` and reconnect atlas, and tells you so once, on your next prompt. atlas also tells you about
+   run `/mcp` and reconnect atlas, and tells you so once, on your next prompt. From the release after
+   0.15.0 on, a running server instead hands its session to the staged release between two requests (a hot
+   swap: the old process stays as a relay between Claude Code and the new one), so no reconnect is needed;
+   the status line badge shows the staged version while the swap is pending, then the version now serving.
+   The swap waits for a moment with no call or hook in flight. Every later release in the session is
+   swapped in the same way by that relay, which ends the process it replaces, so one relay and one server
+   remain. It asks for `/mcp` only when the swap cannot happen: it failed three times (a slow call is
+   not a failure), or the new release speaks another handover protocol. After a swap atlas sends
+   `notifications/tools/list_changed` so Claude Code reloads the tool list; that Claude Code acts on it
+   (list_changed support, changelog 2.1.0) is unverified, from the changelog. atlas also tells you about
    updates with one line at session start (shown to you, not added to the model's context, once per
    version): a newer release when you are pinned or have updates off, or the release you were moved to with
    its highlights. When the installed plugin is older than the release that last changed the plugin's hooks

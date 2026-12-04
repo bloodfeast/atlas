@@ -166,6 +166,7 @@ Subcommands:
   atlas backlog [--all] [--as-of TIME] [--json] | dismiss ID --because KEY   ruled work that fell off the queue: aging and waiting items (proposed; the written order is unchanged)
   atlas pr-events serve [--port N] [--lane LANE]   run one gh webhook forward per repository, listen on 127.0.0.1 for their signed GitHub PR events, and file each as a journal note
   atlas track check | smoke [--issue KEY] [--page ID] [--jql Q] [--cql Q] | issue KEY | jql Q [--fields LIST] | page ID | cql Q | snapshot ITEM | comment KEY | transition KEY --to S | edit KEY | page-update ID   project tracking: read Jira and Confluence directly with a token from the environment variable project_tracking.atlassian names; the four writes show their request and send only with --apply, behind writes.* in the config
+  atlas brief --ticket KEY --out PATH   draft a builder brief from a tracker issue (project tracking): the judge header, a Ticket: line, a guessed Kind and Lane to confirm
   atlas ideas [list | show ID | file TEXT... | dismiss ID... | answer ID yes|no | convert ID ruling|queue | labels]   ideas caught from prompts, and the questions about them
   atlas worktrees [list | history PATH | backfill | gc [--apply]]   the worktree ownership ledger: open owners, one path's spans, an owner row for each worktree without one, and the cleanup of stale worktrees, their build output and atlas's Docker objects (a dry run without --apply)
   atlas trust cpp ROOT   approves the code root ROOT's compile_commands.json as it is now, so scip-clang runs on it while code.roots[].cpp.trust is \"ask\" (refused when it names a compiler inside the repository)
@@ -195,8 +196,18 @@ enum Mode {
     /// `--misses-week [--since TIME]`: the weekly top-10 misses pass.
     MissesWeek(String),
     /// `--hook-report [--transcripts DIR] [--since TIME] [--rows]`.
-    HookReport { transcripts: Option<PathBuf>, since: String, rows: bool, tune: Option<f64> },
-    CompactReport { transcripts: Option<PathBuf>, since: String, rows: bool, sweep: Vec<u64> },
+    HookReport {
+        transcripts: Option<PathBuf>,
+        since: String,
+        rows: bool,
+        tune: Option<f64>,
+    },
+    CompactReport {
+        transcripts: Option<PathBuf>,
+        since: String,
+        rows: bool,
+        sweep: Vec<u64>,
+    },
     CodeIndex(Vec<String>),
     Embed(usize),
     EmbedCheck(PathBuf),
@@ -234,13 +245,24 @@ fn memory_tree(setup: &Setup, dir: Option<PathBuf>, check_only: bool) -> Result<
     let export = m.exports.iter().find(|e| e.name == spec.export).ok_or_else(|| format!("no memory export named {:?}", spec.export))?;
     let dir = match dir {
         Some(d) => d,
-        None => setup.atlas.sources.iter().find(|s| s.name == spec.export).map(|s| s.root.clone()).ok_or_else(|| format!("no source named {:?}; pass the memory folder", spec.export))?,
+        None => setup
+            .atlas
+            .sources
+            .iter()
+            .find(|s| s.name == spec.export)
+            .map(|s| s.root.clone())
+            .ok_or_else(|| format!("no source named {:?}; pass the memory folder", spec.export))?,
     };
     let t0 = std::time::Instant::now();
     let mut embed = tree::embedder(&m.model, m.embed_threads);
     let (churn, _) = tree::rebuild(&dir, &export.index, spec, &mut *embed, !check_only).map_err(|e| e.to_string())?;
     let verb = if check_only { "would change" } else { "changed" };
-    println!("memory tree {}: {verb}: {} ({:.0} ms)", atlas::paths::strip_verbatim(dir.clone()).display(), churn.line(), t0.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "memory tree {}: {verb}: {} ({:.0} ms)",
+        atlas::paths::strip_verbatim(dir.clone()).display(),
+        churn.line(),
+        t0.elapsed().as_secs_f64() * 1e3
+    );
     for f in &churn.written {
         println!("  write {f}");
     }
@@ -282,7 +304,8 @@ fn memory_tree(setup: &Setup, dir: Option<PathBuf>, check_only: bool) -> Result<
 /// `--rows` one tab-separated row per key for `scripts/tune_inject_floor.py`.
 /// The vaults and sources by name, for lines refs.
 fn ref_roots(setup: &Setup) -> Vec<atlas::compact::RefRoot> {
-    let mut roots: Vec<atlas::compact::RefRoot> = setup.vaults.iter().map(|(n, r)| atlas::compact::RefRoot::Vault(n.clone(), r.clone())).collect();
+    let mut roots: Vec<atlas::compact::RefRoot> =
+        setup.vaults.iter().map(|(n, r)| atlas::compact::RefRoot::Vault(n.clone(), r.clone())).collect();
     roots.extend(setup.atlas.sources.iter().map(|s| atlas::compact::RefRoot::Source(s.clone())));
     roots
 }
@@ -311,15 +334,25 @@ fn compact_report(setup: &Setup, dir: &std::path::Path, since: &str, rows: bool,
     files.sort();
     let med = |mut v: Vec<f64>| -> f64 {
         v.sort_by(f64::total_cmp);
-        if v.is_empty() { 0.0 } else { atlas::baseline::median(&v) }
+        if v.is_empty() {
+            0.0
+        } else {
+            atlas::baseline::median(&v)
+        }
     };
     let p95 = |mut v: Vec<f64>| -> f64 {
         v.sort_by(f64::total_cmp);
-        if v.is_empty() { 0.0 } else { atlas::baseline::quantile(&v, 0.95) }
+        if v.is_empty() {
+            0.0
+        } else {
+            atlas::baseline::quantile(&v, 0.95)
+        }
     };
-    let (mut n, mut manual, mut pre, mut summ, mut refs, mut dangling, mut changed, mut bare, mut missing) = (0usize, 0usize, 0.0, 0.0, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut n, mut manual, mut pre, mut summ, mut refs, mut dangling, mut changed, mut bare, mut missing) =
+        (0usize, 0usize, 0.0, 0.0, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut after, mut misses, mut named, mut facts, mut kept) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    let (mut ratios, mut post_ratios, mut resume, mut check_ms, mut durations) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut ratios, mut post_ratios, mut resume, mut check_ms, mut durations) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     if rows {
         println!("file\ttime\ttrigger\tpre\tpost\tsummary_tokens\tratio\trefs\tdangling\tchanged\tbare\tbare_missing\tlookups_after\tmisses\tmisses_named\tfacts\tfacts_in_summary\tresume_tokens\tcheck_ms");
     }
@@ -329,7 +362,8 @@ fn compact_report(setup: &Setup, dir: &std::path::Path, since: &str, rows: bool,
     // have had, built from the segment before it and the store as of then.
     let budget = setup.memory.bytes_for(setup.memory.compact.card_tokens);
     let (mut card_toks, mut ckpt_ms, mut hook_ms, mut hook_share) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut miss_cov, mut fact_cov, mut miss_tok, mut overheads, mut summaries, mut auto_pre) = (0usize, 0usize, 0.0, Vec::new(), Vec::new(), Vec::new());
+    let (mut miss_cov, mut fact_cov, mut miss_tok, mut overheads, mut summaries, mut auto_pre) =
+        (0usize, 0usize, 0.0, Vec::new(), Vec::new(), Vec::new());
     for f in &files {
         let all = atlas::compact::replay(f);
         if all.is_empty() {
@@ -351,7 +385,14 @@ fn compact_report(setup: &Setup, dir: &std::path::Path, since: &str, rows: bool,
             let card = match segs.get(i) {
                 Some((time, tail)) => {
                     let t1 = std::time::Instant::now();
-                    let state = atlas::checkpoint::state(&mem, &session, &tail.start, time, atlas::checkpoint::Lanes::for_project(setup.memory.graph.as_deref())).map_err(s)?;
+                    let state = atlas::checkpoint::state(
+                        &mem,
+                        &session,
+                        &tail.start,
+                        time,
+                        atlas::checkpoint::Lanes::for_project(setup.memory.graph.as_deref()),
+                    )
+                    .map_err(s)?;
                     let b = atlas::checkpoint::body(&state, tail, budget);
                     let built = t1.elapsed().as_secs_f64() * 1e3 + read_ms;
                     ckpt_ms.push(built);
@@ -430,7 +471,12 @@ fn compact_report(setup: &Setup, dir: &std::path::Path, since: &str, rows: bool,
     if n == 0 {
         return Ok(());
     }
-    println!("ratio pre/summary: {:.1}x pooled, {:.1}x median; pre/post (Claude Code's postTokens): {:.1}x median", pre / summ, med(ratios), med(post_ratios));
+    println!(
+        "ratio pre/summary: {:.1}x pooled, {:.1}x median; pre/post (Claude Code's postTokens): {:.1}x median",
+        pre / summ,
+        med(ratios),
+        med(post_ratios)
+    );
     println!(
         "refs: {refs} key@hash refs, {dangling} dangling ({:.1}%), {changed} changed; bare record keys {bare}, {missing} not found ({:.1}%)",
         pct(dangling, refs),
@@ -438,7 +484,11 @@ fn compact_report(setup: &Setup, dir: &std::path::Path, since: &str, rows: bool,
     );
     println!("post-compaction misses: {misses} of {after} lookups in the {} calls after each boundary ({:.1}%), {named} of them named in the summary", atlas::compact::MISS_WINDOW, pct(misses, after));
     println!("fidelity: {kept} of {facts} facts used after a boundary are in its summary ({:.1}%)", pct(kept, facts));
-    println!("resume tokens (tool results before the first edit, write or commit): median {:.0} over {} resumed compactions", med(resume.clone()), resume.len());
+    println!(
+        "resume tokens (tool results before the first edit, write or commit): median {:.0} over {} resumed compactions",
+        med(resume.clone()),
+        resume.len()
+    );
     println!(
         "latency: ref check median {:.1} ms, p95 {:.1} ms; Claude Code's compaction median {:.0} ms",
         med(check_ms.clone()),
@@ -480,7 +530,8 @@ fn compact_report(setup: &Setup, dir: &std::path::Path, since: &str, rows: bool,
 fn threshold_sweep(files: &[PathBuf], thresholds: &[u64], overhead: f64, summary: f64, card: f64, reread: f64, auto_pre: f64) {
     use atlas::checkpoint::{simulate, Arm, Cost};
     let mut seen = std::collections::HashSet::new();
-    let curves: Vec<atlas::checkpoint::Curve> = files.iter().map(|f| atlas::checkpoint::curve(f, &mut seen)).filter(|c| c.points.len() > 1).collect();
+    let curves: Vec<atlas::checkpoint::Curve> =
+        files.iter().map(|f| atlas::checkpoint::curve(f, &mut seen)).filter(|c| c.points.len() > 1).collect();
     let requests: usize = curves.iter().map(|c| c.points.len()).sum();
     println!(
         "sweep: {} sessions, {requests} requests; overhead {overhead:.0}, summary {summary:.0}, card {card:.0}, re-read per compaction {reread:.0} tokens (both arms)",
@@ -488,7 +539,11 @@ fn threshold_sweep(files: &[PathBuf], thresholds: &[u64], overhead: f64, summary
     );
     let run = |t: u64, s: f64| -> Cost {
         let arm = Arm { threshold: t, overhead: overhead as u64, summary: s as u64, reread: reread as u64 };
-        curves.iter().map(|c| simulate(c, &arm)).fold(Cost::default(), |a, b| Cost { compactions: a.compactions + b.compactions, raw: a.raw + b.raw, weighted: a.weighted + b.weighted })
+        curves.iter().map(|c| simulate(c, &arm)).fold(Cost::default(), |a, b| Cost {
+            compactions: a.compactions + b.compactions,
+            raw: a.raw + b.raw,
+            weighted: a.weighted + b.weighted,
+        })
     };
     let pct = |a: f64, b: f64| 100.0 * (a / b.max(1.0) - 1.0);
     println!("threshold\tarm\tcompactions\tinput_tokens\tweighted\tmisses_reread\tatlas_vs_plain_raw\tatlas_vs_plain_weighted");
@@ -497,7 +552,15 @@ fn threshold_sweep(files: &[PathBuf], thresholds: &[u64], overhead: f64, summary
         let p = run(t, summary);
         let a = run(t, summary + card);
         println!("{t}\tplain\t{}\t{:.0}\t{:.0}\t{:.0}\t\t", p.compactions, p.raw, p.weighted, p.compactions as f64 * reread);
-        println!("{t}\tatlas\t{}\t{:.0}\t{:.0}\t{:.0}\t{:+.2}%\t{:+.2}%", a.compactions, a.raw, a.weighted, a.compactions as f64 * reread, pct(a.raw, p.raw), pct(a.weighted, p.weighted));
+        println!(
+            "{t}\tatlas\t{}\t{:.0}\t{:.0}\t{:.0}\t{:+.2}%\t{:+.2}%",
+            a.compactions,
+            a.raw,
+            a.weighted,
+            a.compactions as f64 * reread,
+            pct(a.raw, p.raw),
+            pct(a.weighted, p.weighted)
+        );
         if a.raw <= p.raw && a.weighted <= p.weighted {
             wins.push(t);
         }
@@ -544,15 +607,28 @@ fn hook_report(setup: &Setup, transcripts: Option<&std::path::Path>, since: &str
     }
     all.sort_by(|a, b| a.time.cmp(&b.time));
     let mut judge = hook_hits::Judge::new(&mem, &setup.memory.exports);
-    let verdicts: Vec<(Injection, Option<&'static str>)> = all.into_iter().map(|i| {
-        let h = judge.hit(&i);
-        (i, h)
-    }).collect();
+    let verdicts: Vec<(Injection, Option<&'static str>)> = all
+        .into_iter()
+        .map(|i| {
+            let h = judge.hit(&i);
+            (i, h)
+        })
+        .collect();
     let bpt = setup.memory.bytes_per_token;
     println!("hook\tinjected\thits\thit_rate\tby_key\tby_source\tby_quote\ttokens_injected\ttokens_on_hits");
     for (hook, t) in hook_hits::totals(&verdicts) {
         let rate = if t.injected > 0 { t.hits as f64 / t.injected as f64 } else { 0.0 };
-        println!("{hook}\t{}\t{}\t{:.1}%\t{}\t{}\t{}\t{:.0}\t{:.0}", t.injected, t.hits, rate * 100.0, t.by_rule[0], t.by_rule[1], t.by_rule[2], t.bytes as f64 / bpt, t.hit_bytes as f64 / bpt);
+        println!(
+            "{hook}\t{}\t{}\t{:.1}%\t{}\t{}\t{}\t{:.0}\t{:.0}",
+            t.injected,
+            t.hits,
+            rate * 100.0,
+            t.by_rule[0],
+            t.by_rule[1],
+            t.by_rule[2],
+            t.bytes as f64 / bpt,
+            t.hit_bytes as f64 / bpt
+        );
     }
     if let Some(scale) = tune {
         println!("floor\tkept\thits\thit_rate\ttokens_injected\thits_per_1k_tokens\tnet_tokens");
@@ -571,7 +647,14 @@ fn hook_report(setup: &Setup, transcripts: Option<&std::path::Path>, since: &str
             }
         }
         let b = hook_hits::tune(&verdicts, scale, active);
-        println!("tuned recall.inject_floor {:.4} (hit scale {scale}): keeps {} of {}, {} hits, net {:.0} tokens", b.floor, b.kept, verdicts.len(), b.hits, b.net / bpt);
+        println!(
+            "tuned recall.inject_floor {:.4} (hit scale {scale}): keeps {} of {}, {} hits, net {:.0} tokens",
+            b.floor,
+            b.kept,
+            verdicts.len(),
+            b.hits,
+            b.net / bpt
+        );
     }
     // Gate timing per event (#416): p50/p95/max from arrival, the queue's
     // p95, refusals, and the watchdog's answers past the budget.
@@ -582,7 +665,19 @@ fn hook_report(setup: &Setup, transcripts: Option<&std::path::Path>, since: &str
         println!("row\thook\ttime\tsession\tagent\tkey\tcos\tfts\tbytes\tread\thit");
         for (i, h) in &verdicts {
             let opt = |x: Option<f64>| x.map_or("-".to_string(), |v| format!("{v:.4}"));
-            println!("row\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", i.hook, i.time, i.session, i.agent, i.key, opt(i.cos.map(f64::from)), opt(i.fts), i.bytes, i.read, h.unwrap_or("-"));
+            println!(
+                "row\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                i.hook,
+                i.time,
+                i.session,
+                i.agent,
+                i.key,
+                opt(i.cos.map(f64::from)),
+                opt(i.fts),
+                i.bytes,
+                i.read,
+                h.unwrap_or("-")
+            );
         }
     }
     Ok(())
@@ -591,7 +686,7 @@ fn hook_report(setup: &Setup, transcripts: Option<&std::path::Path>, since: &str
 /// The bare words recognised as `argv[1]`, or after leading
 /// [`LEADING_OPTIONS`].
 const SUBCOMMANDS: &[&str] =
-    &["run", "slice", "settings", "grammar", "ruling", "entry", "queue", "ideas", "rules", "backlog", "pr-events", "worktrees", "track", "goal", "trust"];
+    &["run", "slice", "settings", "grammar", "ruling", "entry", "queue", "ideas", "rules", "backlog", "pr-events", "worktrees", "track", "brief", "goal", "trust"];
 
 /// The usage of a subcommand asked for its help, `None` when it was not: only
 /// the first word after it counts, so `atlas run -- cargo --help` still runs and a
@@ -618,6 +713,7 @@ fn sub_help(word: &str, rest: &[String]) -> Option<&'static str> {
         "backlog" => atlas::backlog::USAGE,
         "pr-events" => atlas::pr_listen::USAGE,
         "track" => atlas::trackers::USAGE,
+        "brief" => atlas::trackers::brief::USAGE,
         "goal" => atlas::goal::USAGE,
         _ => return None,
     })
@@ -791,7 +887,9 @@ fn run() -> Result<ExitCode, String> {
             "--config" => config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?)),
             "--rescan" => mode = Mode::Rescan,
             "--setup" => mode = Mode::Setup,
-            "--token-report" => mode = Mode::TokenReport { repeats: false, since: String::new(), tsv: false, verbose: false, transcripts: None },
+            "--token-report" => {
+                mode = Mode::TokenReport { repeats: false, since: String::new(), tsv: false, verbose: false, transcripts: None }
+            }
             "--tsv" => match &mut mode {
                 Mode::TokenReport { tsv, .. } => *tsv = true,
                 _ => return Err("--tsv goes after --token-report".into()),
@@ -824,7 +922,12 @@ fn run() -> Result<ExitCode, String> {
             "--compact-report" => mode = Mode::CompactReport { transcripts: None, since: String::new(), rows: false, sweep: Vec::new() },
             "--sweep" => match &mut mode {
                 Mode::CompactReport { sweep, .. } => {
-                    *sweep = args.next().ok_or("--sweep needs thresholds, e.g. 150000,250000,400000")?.split(',').map(|t| t.trim().parse::<u64>().map_err(|_| format!("--sweep: {t:?} is not a token count"))).collect::<Result<_, _>>()?
+                    *sweep = args
+                        .next()
+                        .ok_or("--sweep needs thresholds, e.g. 150000,250000,400000")?
+                        .split(',')
+                        .map(|t| t.trim().parse::<u64>().map_err(|_| format!("--sweep: {t:?} is not a token count")))
+                        .collect::<Result<_, _>>()?
                 }
                 _ => return Err("--sweep goes after --compact-report".into()),
             },
@@ -835,7 +938,10 @@ fn run() -> Result<ExitCode, String> {
                 _ => return Err("--transcripts goes after --hook-report, --compact-report or --token-report".into()),
             },
             "--since" => match &mut mode {
-                Mode::HookReport { since, .. } | Mode::MissesWeek(since) | Mode::CompactReport { since, .. } | Mode::TokenReport { since, .. } => *since = args.next().ok_or("--since needs a time")?,
+                Mode::HookReport { since, .. }
+                | Mode::MissesWeek(since)
+                | Mode::CompactReport { since, .. }
+                | Mode::TokenReport { since, .. } => *since = args.next().ok_or("--since needs a time")?,
                 _ => return Err("--since goes after --hook-report, --compact-report, --misses-week or --token-report --repeats".into()),
             },
             "--rows" => match &mut mode {
@@ -907,7 +1013,8 @@ fn run() -> Result<ExitCode, String> {
             "--hook" => mode = Mode::Hook,
             "--client" => {
                 let n = args.next().ok_or("--client needs a name: claude, copilot, codex, gemini or opencode")?;
-                hook_client = atlas::clients::Client::parse(&n).ok_or_else(|| format!("--client {n:?}: expected claude, copilot, codex, gemini or opencode"))?;
+                hook_client = atlas::clients::Client::parse(&n)
+                    .ok_or_else(|| format!("--client {n:?}: expected claude, copilot, codex, gemini or opencode"))?;
             }
             "--event" => hook_event = args.next().ok_or("--event needs an event name")?,
             "--statusline" => mode = Mode::StatusLine,
@@ -917,7 +1024,10 @@ fn run() -> Result<ExitCode, String> {
             #[cfg(feature = "dev")]
             "--queries" => bench_opts.queries = Some(PathBuf::from(args.next().ok_or("--queries needs a file")?)),
             #[cfg(feature = "dev")]
-            "--cold-runs" => bench_opts.cold_runs = args.next().and_then(|n| n.parse().ok()).filter(|n| *n >= 1).ok_or("--cold-runs needs a count of 1 or more")?,
+            "--cold-runs" => {
+                bench_opts.cold_runs =
+                    args.next().and_then(|n| n.parse().ok()).filter(|n| *n >= 1).ok_or("--cold-runs needs a count of 1 or more")?
+            }
             #[cfg(feature = "dev")]
             "--before" => {
                 let exe = args.next().ok_or("--before needs EXE CONFIG")?;
@@ -978,7 +1088,8 @@ fn run() -> Result<ExitCode, String> {
     } else {
         None
     };
-    let event_cwd = hook_input.as_ref().and_then(|v| v.get("cwd")).and_then(atlas::json::Value::as_str).filter(|c| !c.is_empty()).map(PathBuf::from);
+    let event_cwd =
+        hook_input.as_ref().and_then(|v| v.get("cwd")).and_then(atlas::json::Value::as_str).filter(|c| !c.is_empty()).map(PathBuf::from);
     let cwd = event_cwd.or_else(|| std::env::current_dir().ok()).unwrap_or_default();
     let mut graph = atlas::project::Graph::default();
     let mut offer_ctx: Option<atlas::claude_settings::OfferCtx> = None;
@@ -1078,7 +1189,11 @@ fn run() -> Result<ExitCode, String> {
             // The marker `atlas --hook` finds this server's socket by, and
             // reads to tell the user when the server is gone. Logged, not
             // printed.
-            let _ = std::io::Write::write_fmt(&mut io::stderr(), format_args!("atlas live marker: {}\n", atlas::server_check::mark()));
+            // A child a hot swap started marks itself at the commit point
+            // instead (#191, review M1 of #492).
+            if !atlas::hot_swap::handed_over() {
+                let _ = std::io::Write::write_fmt(&mut io::stderr(), format_args!("atlas live marker: {}\n", atlas::server_check::mark()));
+            }
             match serve_mode(&setup, loaded.as_ref(), &models, calib_plan, selector, &log) {
                 Ok((why, code)) => {
                     log.exit(why);
@@ -1098,7 +1213,9 @@ fn run() -> Result<ExitCode, String> {
             "settings" if rest.len() == 2 && matches!(rest[0].as_str(), "on" | "off") && rest[1] == "update" => {
                 settings_mode(config.as_deref(), rest[0] == "on", "update")
             }
-            "settings" => atlas::claude_settings::cli(rest, config.as_deref(), &setup.db, setup.memory.user_state.as_deref(), project.as_deref()),
+            "settings" => {
+                atlas::claude_settings::cli(rest, config.as_deref(), &setup.db, setup.memory.user_state.as_deref(), project.as_deref())
+            }
             "trust" => atlas::cpp_trust::cli(&rest, setup.code.as_ref()).map(|out| {
                 print!("{out}");
                 ExitCode::SUCCESS
@@ -1118,8 +1235,24 @@ fn run() -> Result<ExitCode, String> {
             }
             "queue" => {
                 let mut store = atlas::memory::MemoryStore::open(&setup.memory.store).map_err(|e| e.to_string())?;
-                let orch = atlas::orchestrate::resolve(loaded.as_ref().and_then(|c| c.orchestrate.as_ref()), None, None, |k| std::env::var(k).ok());
-                atlas::queue::cli(&rest, &mut store, &orch, &atlas::pr_events::served(setup.memory.graph.as_deref()))
+                let orch = atlas::orchestrate::resolve(loaded.as_ref().and_then(|c| c.orchestrate.as_ref()), None, None, |k| {
+                    std::env::var(k).ok()
+                });
+                let code = atlas::queue::cli(&rest, &mut store, &orch, &atlas::pr_events::served(setup.memory.graph.as_deref()))?;
+                // `queue done KEY` closes work: the tickets linked to KEY move to
+                // done (project tracking sync), queued here and sent by a detached sender.
+                if code == ExitCode::SUCCESS && rest.first().map(String::as_str) == Some("done") {
+                    if let Some(key) = rest.get(1).filter(|k| atlas::trackers::sync::lane_of_queue_key(k).is_some()) {
+                        let settings = atlas::trackers::Settings::from_config(loaded.as_ref().and_then(|c| c.trackers.as_ref()))?;
+                        if let Some(s) = settings.as_ref().filter(|s| s.sync.is_some()) {
+                            use atlas::trackers::sync::{lane_of_queue_key, queue_event, Event, Pending};
+                            let lane = lane_of_queue_key(key).unwrap_or_default().to_string();
+                            let p = Pending { lane, event: Event::Done, queue_key: Some(key.clone()), tickets: Vec::new() };
+                            queue_event(s, &setup.memory.store, &p);
+                        }
+                    }
+                }
+                Ok(code)
             }
             "worktrees" => {
                 let store = atlas::memory::MemoryStore::open(&setup.memory.store).map_err(|e| e.to_string())?;
@@ -1151,7 +1284,9 @@ fn run() -> Result<ExitCode, String> {
             }
             "backlog" => {
                 let mut store = atlas::memory::MemoryStore::open(&setup.memory.store).map_err(|e| e.to_string())?;
-                let orch = atlas::orchestrate::resolve(loaded.as_ref().and_then(|c| c.orchestrate.as_ref()), None, None, |k| std::env::var(k).ok());
+                let orch = atlas::orchestrate::resolve(loaded.as_ref().and_then(|c| c.orchestrate.as_ref()), None, None, |k| {
+                    std::env::var(k).ok()
+                });
                 let s = atlas::backlog::Settings::from_config(loaded.as_ref().and_then(|c| c.backlog.as_ref()))?;
                 atlas::backlog::cli(&rest, &mut store, Some(&setup.db), &s, &orch)
             }
@@ -1159,9 +1294,16 @@ fn run() -> Result<ExitCode, String> {
                 let mut store = atlas::memory::MemoryStore::open(&setup.memory.store).map_err(|e| e.to_string())?;
                 let s = atlas::pr_listen::Settings::from_config(loaded.as_ref().and_then(|c| c.pr_events.as_ref()))?;
                 let graph = setup.memory.graph.as_deref();
-                atlas::pr_listen::cli(&rest, &mut store, &setup.memory.store, &atlas::pr_events::served(graph), &atlas::pr_events::forwarded(graph), &s)
+                atlas::pr_listen::cli(
+                    &rest,
+                    &mut store,
+                    &setup.memory.store,
+                    &atlas::pr_events::served(graph),
+                    &atlas::pr_events::forwarded(graph),
+                    &s,
+                )
             }
-            "track" => {
+            "track" | "brief" => {
                 let settings = atlas::trackers::Settings::from_config(loaded.as_ref().and_then(|c| c.trackers.as_ref()))?;
                 let env = |n: &str| std::env::var(n).ok();
                 let ctx = atlas::trackers::Ctx {
@@ -1171,7 +1313,11 @@ fn run() -> Result<ExitCode, String> {
                     store: &setup.memory.store,
                     env: &env,
                 };
-                atlas::trackers::cli(&rest, &ctx)
+                if word == "brief" {
+                    atlas::trackers::brief::cli(&rest, &ctx)
+                } else {
+                    atlas::trackers::cli(&rest, &ctx)
+                }
             }
             "ruling" | "entry" => {
                 let mut store = setup.open()?;
@@ -1269,13 +1415,18 @@ fn run() -> Result<ExitCode, String> {
             // SessionStart's first-run project offer needs the configuration file
             // (to add to) and the folders it already indexes.
             if let Some(c) = loaded.as_ref() {
-                h.set_offer_paths(atlas::claude_settings::Paths::detect_in(config.as_deref(), &setup.db, setup.memory.user_state.as_deref()));
+                h.set_offer_paths(atlas::claude_settings::Paths::detect_in(
+                    config.as_deref(),
+                    &setup.db,
+                    setup.memory.user_state.as_deref(),
+                ));
                 h.set_project_roots(Some(atlas::claude_settings::configured_roots(c)));
                 h.set_offer_ctx(offer_ctx.clone());
             }
             h.set_roots(ref_roots(&setup));
             if let Some(code) = &setup.code {
-                let ask: Vec<(String, std::path::PathBuf)> = code.roots.iter().filter(|r| r.cpp == atlas::config::CppTrust::Ask).map(|r| (r.name.clone(), r.root.clone())).collect();
+                let ask: Vec<(String, std::path::PathBuf)> =
+                    code.roots.iter().filter(|r| r.cpp == atlas::config::CppTrust::Ask).map(|r| (r.name.clone(), r.root.clone())).collect();
                 if !ask.is_empty() {
                     h.set_cpp_ask(code.dir.clone(), ask);
                 }
@@ -1287,8 +1438,16 @@ fn run() -> Result<ExitCode, String> {
             let mut a = h.handle_from(&ev, atlas::hook_budget::process_start());
             atlas::hook_gate::end();
             if !ev.tool_use {
-                let outcome = if a.deny.is_some() || a.block.is_some() { atlas::hook_gate::Outcome::Deny } else { atlas::hook_gate::Outcome::Pass };
-                h.log_gate(atlas::hook_gate::row(&ev.event, &ev.tool_name, !ev.agent_id.is_empty(), atlas::hook_budget::process_start(), h.budget_phases(), outcome));
+                let outcome =
+                    if a.deny.is_some() || a.block.is_some() { atlas::hook_gate::Outcome::Deny } else { atlas::hook_gate::Outcome::Pass };
+                h.log_gate(atlas::hook_gate::row(
+                    &ev.event,
+                    &ev.tool_name,
+                    !ev.agent_id.is_empty(),
+                    atlas::hook_budget::process_start(),
+                    h.budget_phases(),
+                    outcome,
+                ));
             }
             // The update notice (issue #190): a line the user sees, never the
             // model's context, once per version. Local files only: the
@@ -1331,7 +1490,9 @@ fn run() -> Result<ExitCode, String> {
             // binary on disk.
             let mut sink = Vec::new();
             let _ = std::io::Read::read_to_end(&mut io::stdin(), &mut sink);
-            let session = atlas::json::parse_bytes(&sink).ok().and_then(|v| v.get("session_id").and_then(atlas::json::Value::as_str).map(str::to_string));
+            let session = atlas::json::parse_bytes(&sink)
+                .ok()
+                .and_then(|v| v.get("session_id").and_then(atlas::json::Value::as_str).map(str::to_string));
             let p = atlas::update::policy(loaded.as_ref().and_then(|c| c.update.as_ref()));
             if let Some(b) = atlas::update::badge(&update_state_dir(&setup), &p, session.as_deref()) {
                 println!("{b}");
@@ -1372,7 +1533,13 @@ fn run() -> Result<ExitCode, String> {
                 println!("snapshot skipped: another session kept writing during three tries; run it again");
                 return Ok(ExitCode::from(1));
             };
-            println!("snapshot {} ({} bytes, {} records verified); {} older folded into the archive", s.path.display(), s.bytes, s.records, s.rolled.len());
+            println!(
+                "snapshot {} ({} bytes, {} records verified); {} older folded into the archive",
+                s.path.display(),
+                s.bytes,
+                s.records,
+                s.rolled.len()
+            );
             for f in &s.rolled {
                 println!("folded {}: {} versions, {} new to the archive", f.snapshot.display(), f.versions, f.added);
             }
@@ -1389,7 +1556,10 @@ fn run() -> Result<ExitCode, String> {
                 }
                 Some(a) => {
                     let sup = a.superseded.as_ref().map_or(String::new(), |(by, t)| format!(", superseded {t} by {by}"));
-                    println!("{} v{} written {} ({} {}{sup})\nsha {}\n{}\n{}{}", a.key, a.seq, a.time, a.kind, a.scope, a.sha, a.title, a.meta, a.body);
+                    println!(
+                        "{} v{} written {} ({} {}{sup})\nsha {}\n{}\n{}{}",
+                        a.key, a.seq, a.time, a.kind, a.scope, a.sha, a.title, a.meta, a.body
+                    );
                     Ok(ExitCode::SUCCESS)
                 }
             }
@@ -1402,7 +1572,14 @@ fn run() -> Result<ExitCode, String> {
             for spec in &m.exports {
                 let t0 = std::time::Instant::now();
                 let r = atlas::memory::export::write(&store, spec, dir, adopt).map_err(|e| e.to_string())?;
-                println!("{}: {} written, {} unchanged, {} refused ({:.1} ms)", spec.name, r.written.len(), r.unchanged, r.refused.len(), t0.elapsed().as_secs_f64() * 1e3);
+                println!(
+                    "{}: {} written, {} unchanged, {} refused ({:.1} ms)",
+                    spec.name,
+                    r.written.len(),
+                    r.unchanged,
+                    r.refused.len(),
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
                 for (p, why) in &r.refused {
                     println!("refused {}: {why}", p.display());
                 }
@@ -1422,8 +1599,10 @@ fn run() -> Result<ExitCode, String> {
             let mut w = store.writer().map_err(|e| e.to_string())?;
             let mut reports = Vec::new();
             for (name, path) in &pairs {
-                let spec = m.exports.iter().find(|e| &e.name == name).ok_or_else(|| format!("no export named {name:?} in memory.exports"))?;
-                reports.push(atlas::memory::import::import(&mut w, spec, path, "atlas --memory-import").map_err(|e| format!("{name}: {e}"))?);
+                let spec =
+                    m.exports.iter().find(|e| &e.name == name).ok_or_else(|| format!("no export named {name:?} in memory.exports"))?;
+                reports
+                    .push(atlas::memory::import::import(&mut w, spec, path, "atlas --memory-import").map_err(|e| format!("{name}: {e}"))?);
             }
             w.commit().map_err(|e| e.to_string())?;
             for r in &reports {
@@ -1524,7 +1703,9 @@ fn run() -> Result<ExitCode, String> {
             let conn = atlas::calibrate::open(&plan.db)?;
             let why = atlas::calibrate::stale(&conn, &plan)?.unwrap_or_else(|| "by hand".into());
             match &plan.projects {
-                Some(p) => eprintln!("calibrating ({why}): transcripts in {}, skipping folders that match {}", p.display(), plan.skips.join(", ")),
+                Some(p) => {
+                    eprintln!("calibrating ({why}): transcripts in {}, skipping folders that match {}", p.display(), plan.skips.join(", "))
+                }
                 None => eprintln!("calibrating ({why}): no home folder, so no Claude Code transcripts to read"),
             }
             let mut file = match &audit {
@@ -1661,7 +1842,14 @@ fn run() -> Result<ExitCode, String> {
                     println!("none");
                 }
                 for r in rows {
-                    println!("{}\t{}\t{:.0}\t{}\t{}", r.what, r.count, r.tokens, r.last.get(..16).unwrap_or(&r.last), r.query.replace(['\t', '\n'], " "));
+                    println!(
+                        "{}\t{}\t{:.0}\t{}\t{}",
+                        r.what,
+                        r.count,
+                        r.tokens,
+                        r.last.get(..16).unwrap_or(&r.last),
+                        r.query.replace(['\t', '\n'], " ")
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -1690,7 +1878,7 @@ fn run() -> Result<ExitCode, String> {
             let load_ms = t0.elapsed().as_secs_f64() * 1e3;
             let threads = if threads == 0 { setup.embed_threads } else { threads };
             let mut conn = atlas::store::open_raw(&setup.db).map_err(|e| e.to_string())?;
-            let pending =atlas::semantic::missing(&conn, &model.id).map_err(|e| e.to_string())?;
+            let pending = atlas::semantic::missing(&conn, &model.id).map_err(|e| e.to_string())?;
             let (unsplit, _) = atlas::semantic::windows_pending(&conn, &model.id).map_err(|e| e.to_string())?;
             let t1 = std::time::Instant::now();
             let mut done = atlas::semantic::Progress::default();
@@ -1736,7 +1924,7 @@ fn run() -> Result<ExitCode, String> {
             // Opening the store brings the schema up to date first.
             drop(setup.open()?);
             let mut conn = atlas::store::open_raw(&setup.db).map_err(|e| e.to_string())?;
-            let holder =format!("pid {} (--code-index)", std::process::id());
+            let holder = format!("pid {} (--code-index)", std::process::id());
             if !atlas::code_index::take_lease(&mut conn, &holder, code.timeout * 2).map_err(|e| e.to_string())? {
                 return Err("another atlas process is indexing code now".into());
             }
@@ -1761,7 +1949,13 @@ fn run() -> Result<ExitCode, String> {
                         rep.total_ms
                         );
                         for (unit, x) in &rep.runs {
-                            println!("{}: {unit}: indexer {:.1} s exit {}{}", rep.root, x.seconds, x.code.map_or_else(|| "none".to_string(), |c| c.to_string()), if x.timed_out { " timed out" } else { "" });
+                            println!(
+                                "{}: {unit}: indexer {:.1} s exit {}{}",
+                                rep.root,
+                                x.seconds,
+                                x.code.map_or_else(|| "none".to_string(), |c| c.to_string()),
+                                if x.timed_out { " timed out" } else { "" }
+                            );
                         }
                     }
                     Err(e) => {
@@ -1785,7 +1979,12 @@ fn run() -> Result<ExitCode, String> {
 /// The measured-ratio line of a baseline: the ratio with what it was
 /// measured from, or, with too little history, why there is none and when it
 /// runs again; then, judged against `plan`, whether it is stale.
-fn print_measured(b: &atlas::baseline::Baseline, when: Option<&str>, side: &atlas::baseline::AtlasSide, plan: Option<&atlas::calibrate::Plan>) {
+fn print_measured(
+    b: &atlas::baseline::Baseline,
+    when: Option<&str>,
+    side: &atlas::baseline::AtlasSide,
+    plan: Option<&atlas::calibrate::Plan>,
+) {
     print!("{}", atlas::token_report::measured_tsv(b, when, side, plan.map(|p| p.fingerprint.as_str())));
 }
 
@@ -1814,7 +2013,10 @@ fn update_at_start(c: Option<&Config>, setup: &Setup, models: &atlas::models::Mo
         let logged = Vaults::new(&vaults)
             .map_err(|e| e.to_string())
             .and_then(|v| Store::open_with(&db, v, atlas_setup.clone()).map_err(|e| e.to_string()))
-            .and_then(|mut s| s.report_miss("update", &url, m, "", "release check at session start (fail open)", "atlas-update").map_err(|e| e.to_string()));
+            .and_then(|mut s| {
+                s.report_miss("update", &url, m, "", "release check at session start (fail open)", "atlas-update")
+                    .map_err(|e| e.to_string())
+            });
         if let Err(e) = logged {
             eprintln!("atlas: update: could not record the miss: {e}");
         }
@@ -1837,7 +2039,9 @@ fn update_at_start(c: Option<&Config>, setup: &Setup, models: &atlas::models::Mo
         }
         Some(o) => record(&o),
         None if cap.is_zero() => {}
-        None => eprintln!("atlas: update: the release check is still running; starting the installed version (a newer one takes effect next start)"),
+        None => eprintln!(
+            "atlas: update: the release check is still running; starting the installed version (a newer one takes effect next start)"
+        ),
     }
     None
 }
@@ -1852,7 +2056,12 @@ fn update_state_dir(setup: &Setup) -> PathBuf {
 /// network call), a platform releases do not cover, or updates and the
 /// notice both off (`update.enabled: false` or a pin, with
 /// `update.notify: false`).
-fn updater(c: Option<&Config>, setup: &Setup, models: &atlas::models::Models, gate: &atlas::update::SwapGate) -> Option<atlas::update::Updater> {
+fn updater(
+    c: Option<&Config>,
+    setup: &Setup,
+    models: &atlas::models::Models,
+    gate: &atlas::update::SwapGate,
+) -> Option<atlas::update::Updater> {
     use atlas::update;
     if !update::release_build() {
         return None;
@@ -1903,7 +2112,12 @@ fn settings_mode(config: Option<&std::path::Path>, on: bool, what: &str) -> Resu
 }
 
 /// `--setup`: the configuration, the data folder and the models.
-fn setup_mode(config: Option<&std::path::Path>, setup: &Setup, models: &atlas::models::Models, c: Option<&Config>) -> Result<ExitCode, String> {
+fn setup_mode(
+    config: Option<&std::path::Path>,
+    setup: &Setup,
+    models: &atlas::models::Models,
+    c: Option<&Config>,
+) -> Result<ExitCode, String> {
     match config {
         Some(c) => println!("config   {}", c.display()),
         None => println!("config   (none: --vault flags only)"),
@@ -1960,7 +2174,13 @@ fn setup_mode(config: Option<&std::path::Path>, setup: &Setup, models: &atlas::m
     atlas::claude_settings::offer_interactive(config, &setup.db, setup.memory.user_state.as_deref())?;
     // Whether to add the folder setup runs in as a source (once per folder).
     if let (Some(c), Ok(cwd)) = (c, std::env::current_dir()) {
-        atlas::claude_settings::offer_project_interactive(config, &setup.db, setup.memory.user_state.as_deref(), &cwd, &atlas::claude_settings::configured_roots(c))?;
+        atlas::claude_settings::offer_project_interactive(
+            config,
+            &setup.db,
+            setup.memory.user_state.as_deref(),
+            &cwd,
+            &atlas::claude_settings::configured_roots(c),
+        )?;
     }
     // Whether to write the rules template into the folder (only where it has no rules).
     if let Ok(cwd) = std::env::current_dir() {
@@ -2016,6 +2236,12 @@ fn serve_mode(
     // so the binary on disk is never left renamed aside.
     let gate = atlas::update::SwapGate::default();
     let _closing = CloseGate(gate.clone());
+    // Started by a hot swap's handover from a binary whose handover
+    // protocol differs: refused before anything is read (#191).
+    if let Some(code) = atlas::hot_swap::child_refusal() {
+        eprintln!("atlas: hot swap: this binary speaks another handover protocol; the session stays on the old binary");
+        return Ok((Exit::Refused, ExitCode::from(code)));
+    }
     if let Some(code) = update_at_start(loaded, setup, models, &gate) {
         return Ok((Exit::Reexec, code));
     }
@@ -2025,25 +2251,47 @@ fn serve_mode(
     // repeats hourly and stages a newer release on disk for the next start
     // (issue #190). Dropped when serving ends, which stops it without
     // waiting for a download.
-    let _live = updater(loaded, setup, models, &gate).map(|u| {
+    // A release it stages is hot swapped in between two requests (#191). A
+    // server a handover started asks its relay, which does every later swap
+    // of the session (ruling b of 2026-12-03).
+    let mut swap = None;
+    let mut live = updater(loaded, setup, models, &gate).map(|u| {
         atlas::update::register_server(&u.state_dir, atlas::update::version());
-        atlas::update::spawn_live(u, atlas::update::CHECK_EVERY)
+        let plugin = atlas::update::installed_plugin_version(&u.exe);
+        let s = if atlas::hot_swap::handed_over() {
+            atlas::hot_swap::Swap::relayed(Some(u.state_dir.clone()), plugin, u.notify)
+        } else {
+            let target = atlas::hot_swap::Target::this_process(u.exe.clone());
+            atlas::hot_swap::Swap::new(target, Some(u.state_dir.clone()), plugin, u.notify)
+        };
+        swap = Some(s);
+        atlas::update::spawn_live_swapping(u, atlas::update::CHECK_EVERY, swap.clone())
     });
+    // A child with no live check still takes its relay's control lines.
+    if swap.is_none() && atlas::hot_swap::handed_over() {
+        swap = Some(atlas::hot_swap::Swap::relayed(None, None, false));
+    }
+    // The startup jobs: with a swap possible, held until the first live
+    // check, so a swap it asks for leaves them to the child and none runs
+    // on in the relay (review S4 of #492).
+    let mut jobs: Vec<atlas::hot_swap::Job> = Vec::new();
     if models.auto_download && !models.missing().is_empty() {
         // In the background: the first answer is not delayed, and
         // until the files are in place recall is lexical.
         let m = models.clone();
-        std::thread::spawn(move || match m.fetch_missing(true) {
-            Ok(done) => {
-                for (id, r) in done {
-                    match r {
-                        Ok(_) => eprintln!("atlas: model {id} downloaded and verified"),
-                        Err(e) => eprintln!("atlas: model {id}: {e}"),
+        jobs.push(Box::new(move || {
+            std::thread::spawn(move || match m.fetch_missing(true) {
+                Ok(done) => {
+                    for (id, r) in done {
+                        match r {
+                            Ok(_) => eprintln!("atlas: model {id} downloaded and verified"),
+                            Err(e) => eprintln!("atlas: model {id}: {e}"),
+                        }
                     }
                 }
-            }
-            Err(e) => eprintln!("atlas: models: {e}"),
-        });
+                Err(e) => eprintln!("atlas: models: {e}"),
+            });
+        }));
     }
     // No scan at startup: every tool brings what it touches up to date
     // (vault tools rescan the vaults, atlas tools check the sources
@@ -2061,6 +2309,8 @@ fn serve_mode(
         // every call with the refusal; nothing else is started.
         Err(e) if e.is_store_too_new() => {
             eprintln!("atlas: {e}");
+            // No swap from here: the jobs start now.
+            jobs.into_iter().for_each(|j| j());
             atlas::protocol::serve_refused(&e, BufReader::new(io::stdin()), io::stdout())
                 .map_err(|e| ServeFail::io(Site::ServeRefused, e))?;
             return Ok((Exit::Refused, ExitCode::SUCCESS));
@@ -2071,15 +2321,23 @@ fn serve_mode(
     // A second open: a store a newer atlas upgraded since the one
     // above (or any other failure) skips the check, never the start.
     match setup.open() {
-        Ok(s) => atlas::grammar::spawn_first_index_check(s, setup.db.clone()),
+        Ok(s) => {
+            let db = setup.db.clone();
+            jobs.push(Box::new(move || atlas::grammar::spawn_first_index_check(s, db)));
+        }
         Err(e) => eprintln!("atlas: the first index check is skipped: {e}"),
     }
     // The baseline of the measured ratio, when missing or stale: its
     // own thread and connection, never a hook's path.
     match calib_plan {
-        Some(Ok(p)) => atlas::calibrate::spawn(p),
+        Some(Ok(p)) => jobs.push(Box::new(move || atlas::calibrate::spawn(p))),
         Some(Err(e)) => eprintln!("atlas calibrate: {e}"),
         None => {}
+    }
+    // Held only where a live check will start them.
+    match (&swap, &live) {
+        (Some(s), Some(_)) => s.defer_start(jobs),
+        _ => jobs.into_iter().for_each(|j| j()),
     }
     let roots: Vec<(String, PathBuf)> = store
         .vaults()
@@ -2133,8 +2391,32 @@ fn serve_mode(
         atlas::restart::note("test seed prepared");
     }
     let _ = std::io::Write::write_fmt(&mut io::stderr(), format_args!("atlas restart point: {armed}\n"));
-    let served =
-        atlas::protocol::serve_with_hooks(&mut server, Some(setup.memory.clone()), Some(index), BufReader::new(io::stdin()), io::stdout());
+    let served = atlas::protocol::serve_with_hooks_swap(
+        &mut server,
+        Some(setup.memory.clone()),
+        Some(index),
+        BufReader::new(io::stdin()),
+        io::stdout(),
+        atlas::restart::REFRESH_EVERY,
+        atlas::server_check::own_socket(),
+        swap.clone(),
+    );
+    if let Some(relay) = swap.as_ref().and_then(|s| s.take_relay()) {
+        // Handed over: the new binary serves the session through this
+        // process. Its server (store, code indexer, ledger) and its checks
+        // go now; it relays, and does the session's later swaps, until the
+        // last child exits, with its code.
+        drop(server);
+        // The child keeps the restart point now: this process's catch is
+        // left nothing to write, so it cannot write a stale one (#221).
+        atlas::restart::prepare(&atlas::restart::Point::default());
+        if let Some(l) = live.take() {
+            l.stop();
+        }
+        gate.close();
+        let st = relay.wait().map_err(|e| ServeFail::io(Site::Serve, e))?;
+        return Ok((Exit::Reexec, ExitCode::from(st.code().unwrap_or(1).clamp(0, 255) as u8)));
+    }
     // A shutdown signal that came with the end of input: its catch finishes
     // before the process exits (#221, S2).
     atlas::restart::before_exit();
@@ -2337,7 +2619,9 @@ mod tests {
         assert!(lead.is_empty());
         assert_eq!(sub, Some(("settings".into(), vec!["list".into()])));
         // Not a subcommand: the option loop sees every argument.
-        for args in [&["--config", "c.json", "--rescan"][..], &["--config"], &["--rescan", "settings", "off", "update"], &["--config", "settings"]] {
+        for args in
+            [&["--config", "c.json", "--rescan"][..], &["--config"], &["--rescan", "settings", "off", "update"], &["--config", "settings"]]
+        {
             let (lead, sub) = split(args);
             assert!(sub.is_none(), "{args:?}");
             assert_eq!(lead.len(), args.len());

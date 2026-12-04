@@ -193,7 +193,7 @@ const TOOLS: &[ToolDef] = &[
         read_only: true,
         schema: || {
             obj(
-                json!({"prompt": s("The launch prompt."), "kind": e(&crate::taskjudge::KINDS), "subagent_type": s(""), "isolation": s("The launch's isolation, e.g. worktree (a worktree agent is a builder)."), "description": s("The launch's description (accepted, not read: a description is never read as a kind).")}),
+                json!({"prompt": s("The launch prompt."), "kind": e(&crate::taskjudge::KINDS.iter().copied().chain([crate::judge_enforce::BRIEF_WRITER]).collect::<Vec<_>>()), "subagent_type": s(""), "isolation": s("The launch's isolation, e.g. worktree (a worktree agent is a builder)."), "description": s("The launch's description (accepted, not read: a description is never read as a kind).")}),
                 &["prompt"],
             )
         },
@@ -457,7 +457,7 @@ const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "recall",
-        description: "Memory records by key (history: true for versions), by query (best whole, the rest as pointers), or a lane's journal (lane). Key h:ID reads a stored output (a digest's handle): its first page, or one selector; key h: lists the newest.",
+        description: "Memory records by key (history: true for versions), by query (best whole, the rest as pointers), or a lane's journal (lane). A query with a lane ranks that lane's records first (your own lane: pass it). Key h:ID reads a stored output (a digest's handle): its first page, or one selector; key h: lists the newest.",
         read_only: true,
         schema: || {
             obj(
@@ -756,11 +756,12 @@ impl Server {
         let cells = crate::taskjudge::Cells::load(&path)?;
         let prompt = arg_str(a, "prompt")?;
         let kind = match opt_str(a, "kind")? {
-            Some(k) => crate::taskjudge::KINDS
-                .iter()
-                .copied()
-                .find(|x| *x == k)
-                .ok_or_else(|| Error::InvalidArgument(format!("kind {k:?}; use {}", crate::taskjudge::KINDS.join(", "))))?,
+            // A brief writer has no cell, so it is not in KINDS; it is pinned below.
+            Some(k) if k == crate::judge_enforce::BRIEF_WRITER => crate::judge_enforce::BRIEF_WRITER,
+            Some(k) => crate::taskjudge::KINDS.iter().copied().find(|x| *x == k).ok_or_else(|| {
+                let kinds = crate::taskjudge::KINDS.join(", ");
+                Error::InvalidArgument(format!("kind {k:?}; use {kinds}, {}", crate::judge_enforce::BRIEF_WRITER))
+            })?,
             // The hook's own kind function, so both report one pick.
             None => crate::judge_enforce::kind_of(
                 &s_orch,
@@ -769,6 +770,16 @@ impl Server {
                 opt_str(a, "isolation")?.unwrap_or(""),
             ),
         };
+        // A brief writer's brief does not exist yet when it launches: its pair
+        // is pinned, with no classifier and no brief read, as the launch hook
+        // pins it (journal:TASK-JUDGE:0389).
+        if kind == crate::judge_enforce::BRIEF_WRITER {
+            let (m, e) = crate::judge_enforce::BRIEF_WRITER_PAIR;
+            return Ok(json!({
+                "line": format!("Judge: brief writer -> {m}/{e} (pinned: every brief writer runs at {m}/{e}, journal:TASK-JUDGE:0389)."),
+                "kind": kind, "model": m, "effort": e, "source": crate::judge_enforce::PINNED,
+            }));
+        }
         // A prompt that names a brief file is judged on that file: a missing
         // file is an error, not a fallback to the pointer (TASK-JUDGE 0268).
         // With neither the classifier nor the speculative rule on, nothing

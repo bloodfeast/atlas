@@ -120,7 +120,7 @@ fn the_inbox_lane_keeps_the_client_name_plain() {
 #[test]
 fn instructions_and_capabilities_are_unchanged() {
     for p in [Profile::Full, Profile::Pull] {
-        assert_eq!(capabilities(p).to_string(), r#"{"tools":{"listChanged":false},"resources":{}}"#);
+        assert_eq!(capabilities(p).to_string(), r#"{"tools":{"listChanged":true},"resources":{}}"#);
         assert_eq!(instructions(p, "x\ny".into()), "x\ny");
     }
 }

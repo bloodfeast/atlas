@@ -136,6 +136,21 @@ pub struct Declared {
     pub repo: Option<String>,
     /// `Branch:`.
     pub branch: Option<String>,
+    /// `Ticket:` (project tracking issue keys, `PROJ-123`; several keys on
+    /// a line or several lines allowed; a malformed word is dropped), read
+    /// only in a header block: a paragraph with a `Kind:` or `Lane:` line,
+    /// outside fences and quotes.
+    pub tickets: Vec<String>,
+}
+
+/// The issue keys of a `Ticket:` value: words split on commas and spaces,
+/// without the punctuation that ends a sentence, kept when `PROJECT-NUMBER`
+/// shaped, upper-cased.
+fn ticket_keys(v: &str) -> Vec<String> {
+    v.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(|w| w.trim_matches(['`', '"', '\'', '.', '(', ')', '[', ']']).to_ascii_uppercase())
+        .filter(|w| crate::trackers::write::issue_key_shaped(w))
+        .collect()
 }
 
 /// A declaration line's value: `Name: value`, with markdown bullets,
@@ -186,7 +201,30 @@ pub fn declared(brief: &str) -> Declared {
 /// [`declared`], reading `Uses:` against `policy` ([`parse_uses`]).
 pub fn declared_in(brief: &str, policy: &Policy) -> Declared {
     let mut d = Declared::default();
+    // `Ticket:` counts only in a header block: a paragraph (up to a blank
+    // line or a fence) that has a `Kind:` or `Lane:` line, outside fences and
+    // quotes, so an example in a fence or quoted prose links nothing.
+    let (mut fenced, mut header, mut tickets) = (false, false, Vec::new());
+    let flush = |d: &mut Declared, tickets: &mut Vec<String>, header: &mut bool| {
+        for k in tickets.drain(..).filter(|_| *header) {
+            if !d.tickets.contains(&k) {
+                d.tickets.push(k);
+            }
+        }
+        *header = false;
+    };
     for line in brief.lines().take(DECL_LINES) {
+        let t = line.trim_start();
+        let fence = t.starts_with("```") || t.starts_with("~~~");
+        fenced ^= fence;
+        if t.is_empty() || fence {
+            flush(&mut d, &mut tickets, &mut header);
+        } else if !fenced && !t.starts_with('>') {
+            header |= decl(line, "kind").is_some() || decl(line, "lane").is_some();
+            if let Some(v) = decl(line, "ticket") {
+                tickets.extend(ticket_keys(v));
+            }
+        }
         if d.lane.is_none() {
             if let Some(v) = decl(line, "lane") {
                 let tok = lane_token(v);
@@ -214,6 +252,7 @@ pub fn declared_in(brief: &str, policy: &Policy) -> Declared {
             d.branch = decl(line, "branch").and_then(first_token);
         }
     }
+    flush(&mut d, &mut tickets, &mut header);
     d
 }
 

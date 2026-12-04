@@ -261,7 +261,12 @@ impl Handles {
                         return Ok(cand);
                     }
                     Some(s) if s == sha => {
-                        self.conn.execute("UPDATE handles SET last_used = ?2 WHERE id = ?1", params![cand, t])?;
+                        // The row also moves to the top of rowid order: rowid is touch
+                        // order, the tie-break in list and evict when last_used ties.
+                        self.conn.execute(
+                            "UPDATE handles SET last_used = ?2, rowid = (SELECT MAX(rowid) + 1 FROM handles) WHERE id = ?1",
+                            params![cand, t],
+                        )?;
                         return Ok(cand);
                     }
                     Some(_) => continue,
@@ -344,7 +349,14 @@ impl Handles {
     pub fn text(&self, id: &str) -> Result<(Row, String)> {
         let row = self.row(id)?;
         let b = std::fs::read(self.blob(&row.sha)).map_err(|e| Error::NotFound(format!("handle {} file: {e}", row.id)))?;
-        crate::store::guarded(&self.conn, || Ok(self.conn.execute("UPDATE handles SET last_used = ?2 WHERE id = ?1", params![row.id, now()])?))?;
+        // The row also moves to the top of rowid order: rowid is touch order, the
+        // tie-break in list and evict when last_used ties.
+        crate::store::guarded(&self.conn, || {
+            Ok(self.conn.execute(
+                "UPDATE handles SET last_used = ?2, rowid = (SELECT MAX(rowid) + 1 FROM handles) WHERE id = ?1",
+                params![row.id, now()],
+            )?)
+        })?;
         Ok((row, String::from_utf8_lossy(&b).into_owned()))
     }
 
@@ -535,7 +547,8 @@ impl Handles {
         Ok(out)
     }
 
-    /// The most recently used handles, newest first.
+    /// The most recently used handles, newest first; a clock tie goes to the
+    /// one touched last (stored, stored again or read), as rowid is touch order.
     ///
     /// # Errors
     ///
@@ -550,7 +563,8 @@ impl Handles {
     }
 
     /// Removes handles unused for longer than the age limit, then the least
-    /// recently used beyond the size cap. Returns how many went.
+    /// recently used beyond the size cap (on a clock tie, the one touched
+    /// longest ago, as rowid is touch order). Returns how many went.
     ///
     /// # Errors
     ///
@@ -1218,7 +1232,8 @@ mod tests {
     }
 
     /// Handles stored in one clock tick tie on `last_used`; the listing then
-    /// names the one stored last as the newest, whatever the ids hash to.
+    /// names the one touched last (here, stored last) as the newest, whatever
+    /// the ids hash to.
     #[test]
     fn handles_tied_on_last_used_list_newest_stored_first() {
         let dir = std::env::temp_dir().join(format!("atlas-handles-tie-{}", std::process::id()));
@@ -1232,6 +1247,83 @@ mod tests {
         let got: Vec<String> = h.list(8).unwrap().into_iter().map(|r| r.id).collect();
         assert_eq!(got, want);
         assert_eq!(h.list(1).unwrap()[0].id, ids[7]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn touch_fixture(tag: &str) -> (Handles, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("atlas-handles-touch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let h = Handles::open(&dir.join("index.db"), HandleCfg::default()).unwrap();
+        (h, dir)
+    }
+
+    fn touch_meta(n: &str, session: &str) -> Meta {
+        Meta { kind: "run".into(), label: n.into(), cmd: n.into(), session: session.into(), ..Meta::default() }
+    }
+
+    /// Forces every handle to one clock value, as a single tick would.
+    fn tie_clock(h: &Handles) {
+        let t = now();
+        h.conn.execute("UPDATE handles SET last_used = ?1", [&t]).unwrap();
+    }
+
+    #[test]
+    fn a_touch_tied_to_a_newer_insert_lists_first() {
+        let (mut h, dir) = touch_fixture("list");
+        let a = h.put(b"out a\n", &touch_meta("a", "")).unwrap().id;
+        let b = h.put(b"out b\n", &touch_meta("b", "")).unwrap().id;
+        h.text(&a).unwrap();
+        tie_clock(&h);
+        let got: Vec<String> = h.list(2).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(got, vec![a.clone(), b]);
+        assert_eq!(h.list(1).unwrap()[0].id, a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_re_put_of_identical_bytes_counts_as_a_touch() {
+        let (mut h, dir) = touch_fixture("reput");
+        let a = h.put(b"out a\n", &touch_meta("a", "")).unwrap().id;
+        let b = h.put(b"out b\n", &touch_meta("b", "")).unwrap().id;
+        let again = h.put(b"out a\n", &touch_meta("a", "")).unwrap().id;
+        assert_eq!(again, a);
+        tie_clock(&h);
+        let got: Vec<String> = h.list(2).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(got, vec![a, b]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_drops_the_handle_touched_longest_ago() {
+        let (mut h, dir) = touch_fixture("evict");
+        let a = h.put(b"out a\n", &touch_meta("a", "")).unwrap().id;
+        let b = h.put(b"out b\n", &touch_meta("b", "")).unwrap().id;
+        h.text(&a).unwrap();
+        tie_clock(&h);
+        h.cfg.cap_bytes = b"out a\n".len() as u64;
+        assert_eq!(h.evict().unwrap(), 1);
+        assert!(h.row(&b).is_err());
+        assert!(h.row(&a).is_ok());
+        assert_eq!(h.text(&a).unwrap().1, "out a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guard for moving a row on touch: the id, text and sessions stay put.
+    #[test]
+    fn a_touched_handle_keeps_its_id_text_and_sessions() {
+        let (mut h, dir) = touch_fixture("keep");
+        let a = h.put(b"out a\n", &touch_meta("a", "s1")).unwrap().id;
+        let b = h.put(b"out b\n", &touch_meta("b", "s2")).unwrap().id;
+        let rowid =
+            |h: &Handles, id: &str| -> i64 { h.conn.query_row("SELECT rowid FROM handles WHERE id = ?1", [id], |r| r.get(0)).unwrap() };
+        let b_before = rowid(&h, &b);
+        let (row, text) = h.text(&a).unwrap();
+        assert!(rowid(&h, &a) > b_before, "touch moves the row past the newest rowid");
+        assert_eq!(row.id, a);
+        assert_eq!(text, "out a\n");
+        assert_eq!(h.row(&a).unwrap().id, a);
+        let n: i64 = h.conn.query_row("SELECT COUNT(*) FROM handle_sessions WHERE id = ?1 AND session = 's1'", [&a], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

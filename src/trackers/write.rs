@@ -103,6 +103,10 @@ pub struct WriteArgs {
     pub apply: bool,
     /// The journal lane.
     pub lane: Option<String>,
+    /// A transition sends nothing when the issue is in one of these
+    /// statuses (names or ids) or in a done status category: it is already
+    /// at the target or past it (journal sync, journal:ATLAS-TRACKERS:0081).
+    pub skip_if_in: Vec<String>,
 }
 
 /// What a write answers: the text, and the exit code (0 done or shown, 1
@@ -340,6 +344,7 @@ impl WriteArgs {
             message: st("message")?,
             apply: bl("apply")?,
             lane: st("lane")?,
+            skip_if_in: Vec::new(),
         })
     }
 }
@@ -1224,6 +1229,11 @@ impl<'a> Cx<'a> {
         if eq_ic(&cur, to) || (!cur_id.is_empty() && cur_id == to) {
             return Ok(done(format!("{}: already {cur}; nothing sent", self.a.target)));
         }
+        let past = self.a.skip_if_in.iter().any(|s| eq_ic(&cur, s) || (!cur_id.is_empty() && cur_id == s.trim()))
+            || (!self.a.skip_if_in.is_empty() && text_of(&self.issue, "/fields/status/statusCategory/key") == "done");
+        if past {
+            return Ok(done(format!("{}: already {cur} (at or past the target); nothing sent", self.a.target)));
+        }
         let list = self.read("transitions", self.s.jira_base(), self.jira_path("transitions").trim_start_matches(self.s.jira_base()))?;
         let all: Vec<&Value> = list.get("transitions").and_then(Value::as_array).map(|v| v.iter().collect()).unwrap_or_default();
         if all.is_empty() {
@@ -1600,7 +1610,7 @@ fn shown(e: &WriteEndpoint, cloud: bool) -> String {
 }
 
 /// True for an issue key: `PROJECT-NUMBER`.
-fn issue_key_shaped(s: &str) -> bool {
+pub(crate) fn issue_key_shaped(s: &str) -> bool {
     s.rsplit_once('-')
         .is_some_and(|(p, n)| project_key_shaped(p) && !n.is_empty() && n.len() <= 12 && n.bytes().all(|b| b.is_ascii_digit()))
 }

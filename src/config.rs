@@ -743,9 +743,10 @@ fn parse_orchestrate(v: &Value, base: &Path) -> Result<crate::orchestrate::Orche
     const KINDS: &str = "builder, reviewer, research, brief-writer or none";
     const MODES: &str = "enforced, advisory or off";
     const FRESH: &str = "auto or ask";
-    let f = Fields::new("orchestrate", v, &["enabled", "window", "stale_minutes", "disk_full_minutes", "default_kind", "mode", "fresh", "types", "kinds", "resources", "aging_minutes", "bare_gpu_words", "reviews", "judge", "worktree_roots", "runq_root"])?;
+    let f = Fields::new("orchestrate", v, &["enabled", "window", "stale_minutes", "disk_full_minutes", "default_kind", "mode", "guided", "fresh", "types", "kinds", "resources", "aging_minutes", "bare_gpu_words", "reviews", "judge", "worktree_roots", "runq_root"])?;
     let mut o = OrchestrateSpec {
         enabled: f.boolean("enabled")?,
+        guided: f.boolean("guided")?,
         window: f.uint("window")?,
         stale_minutes: f.uint("stale_minutes")?,
         disk_full_minutes: f.uint("disk_full_minutes")?,
@@ -1543,6 +1544,37 @@ mod tests {
         assert_eq!((of(Kind::BriefWriter).max, of(Kind::BriefWriter).mode), (Some(0), Some(Mode::Off)));
         assert_eq!(of(Kind::Research).max, Some(4));
         assert!(Config::parse(r#"{"orchestrate": {"kinds": {"brief-writer": {"cap": 1}}}}"#, Path::new(".")).is_err());
+    }
+
+    /// ORCHESTRATE-0002: guided nudges are on by default; nothing that
+    /// denies (the caps, the brief rule, the judge, the review gate) is, and
+    /// `orchestrate.mode` (the context-limit mode) keeps its default.
+    #[test]
+    fn guided_default_is_on_and_denies_off() {
+        use crate::orchestrate::{resolve, Mode};
+        let read = |text: &str| {
+            let c = Config::parse(text, Path::new("b")).unwrap();
+            resolve(c.orchestrate.as_ref(), None, None, |_| None)
+        };
+        for text in [TEMPLATE, "{}", r#"{"orchestrate": {"window": 200000}}"#] {
+            let s = read(text);
+            assert!(s.guided, "guided by default: {text}");
+            assert!(!s.enabled, "caps off: {text}");
+            assert!(!s.judge.brief_required(), "brief rule off: {text}");
+            assert_eq!(s.judge.mode, crate::taskjudge::JudgeMode::Off, "{text}");
+            assert!(!s.reviews.on(), "review gate off: {text}");
+            assert_eq!(s.builder.mode, Mode::Enforced, "context-limit mode unchanged: {text}");
+        }
+        // As `--setup` writes it: guided is not named, so it stays on.
+        let s = read(r#"{"orchestrate": {"enabled": true, "mode": "enforced"}}"#);
+        assert!(s.guided && s.enabled && s.builder.mode == Mode::Enforced);
+        // `false` turns it off; anything but a boolean is refused.
+        let c = Config::parse(r#"{"orchestrate": {"guided": false}}"#, Path::new("b")).unwrap();
+        assert_eq!(c.orchestrate.as_ref().and_then(|o| o.guided), Some(false));
+        assert!(!read(r#"{"orchestrate": {"guided": false}}"#).guided);
+        assert!(read(r#"{"orchestrate": {"guided": true}}"#).guided);
+        let e = Config::parse(r#"{"orchestrate": {"guided": "yes"}}"#, Path::new("b")).unwrap_err().to_string();
+        assert!(e.contains("orchestrate.guided must be true or false"), "{e}");
     }
 
     #[test]

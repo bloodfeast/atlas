@@ -86,7 +86,10 @@ fn routed(n: usize) -> String {
 #[test]
 fn a_reviewer_launch_is_held_to_its_pick_and_logged_with_its_kind() {
     let f = fx("jak-reviewer", "");
-    let mut h = Hooks::open(f.s.clone()).unwrap();
+    // The judge's own lines only, without guided mode's first-run card.
+    let mut s = f.s.clone();
+    s.orchestrate.guided = false;
+    let mut h = Hooks::open(s).unwrap();
     let p = prompt(&f, "reviewer", "REVIEW-X");
     let deny = launch(&mut h, &p, "reviewer", "opus", Some("high"), "v1").deny.expect("off the pick is denied");
     assert!(deny.contains("the pick is sonnet/medium") && deny.contains("reviewer"), "{deny}");

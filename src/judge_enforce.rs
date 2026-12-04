@@ -7,6 +7,18 @@
 //! 2) and appends one row per admitted launch to the dogfood log
 //! (`orchestrate.judge.log`).
 //!
+//! The explore is spread over task kinds ([`task_kind`]: fix, build,
+//! continuation, research, ship, from the brief's name, the lane and the
+//! `Judge:` line): a due explore falls only on a launch of a kind explored
+//! at or below the overall rate ([`spread_allows`]), or on any kind once a
+//! whole extra cadence is overdue. A fix round routes at or below its parent
+//! launch's launched cell ([`fix_cell`]) unless brandon-named; the parent is
+//! its PR's base launch, found by PR number, brief stem, then lane
+//! ([`fix_parent`]). Each row records `task_kind`, `parent_pair`,
+//! `parent_run`, `parent_match` and, when lowered, `classifier_pick`
+//! (journal:TASK-JUDGE:0386, 0387, 0395). A brief writer is its own kind,
+//! pinned to haiku/high ([`decide_brief_writer`], journal:TASK-JUDGE:0389).
+//!
 //! Exceptions, each a prompt line:
 //! - `Judge: brandon-named <model>/<effort>`: Brandon named the model; the
 //!   launch is allowed at that pair, logged with `brandon_named` true and
@@ -273,6 +285,9 @@ pub struct LastRow {
     /// Its pick, when it was an explore below that pick: a climb after it
     /// returns to the pick (TASK-JUDGE 0304), not one rung up.
     pub back_to: Option<(String, String)>,
+    /// For a fix round's parent ([`fix_parent`]), how it was found: `pr`,
+    /// `stem` or `lane`; `None` for a climb's or a continue's last row.
+    pub parent_match: Option<&'static str>,
 }
 
 /// The pair a log row launched at: `launched` when it is a pair, else the
@@ -305,7 +320,98 @@ pub fn last_row(log: &str, lane: &str) -> Option<LastRow> {
     let explore = base["explore"].as_bool() == Some(true) || base["explore"].as_str().is_some_and(|s| !s.trim().is_empty());
     let pick = base["pick"].as_str().and_then(crate::taskjudge::parse_pick);
     let back_to = pick.filter(|p| explore && pair.as_ref().is_some_and(|x| rank(x) < rank(p)));
-    Some(LastRow { row: i + 1, pair, agent_id: s("agent_id"), tool_use_id: s("tool_use_id"), back_to })
+    Some(LastRow { row: i + 1, pair, agent_id: s("agent_id"), tool_use_id: s("tool_use_id"), back_to, parent_match: None })
+}
+
+/// The PR numbers a fix brief names: its file name's all-digit words
+/// (`BRIEF_479_FIX2` -> 479) and each `#N` of its `Acceptance:` line.
+///
+/// A date in the name is never a PR number: an 8-digit word that reads as
+/// YYYYMMDD (year 2000-2099, month 01-12, day 01-31) is dropped, and so is a
+/// year word 2000-2099 together with the one or two words after it when they
+/// read as month 01-12, then day 01-31 (`2026-12-03` is three words). A
+/// year with no month after it stays. A `#N` is never filtered.
+fn pr_numbers(brief: &str, acceptance: &str) -> Vec<String> {
+    let num = |w: &str, lo: u32, hi: u32| w.parse::<u32>().is_ok_and(|n| (lo..=hi).contains(&n));
+    let year = |w: &str| w.len() == 4 && num(w, 2000, 2099);
+    let month = |w: &str| w.len() == 2 && num(w, 1, 12);
+    let day = |w: &str| w.len() == 2 && num(w, 1, 31);
+    let words = name_words(brief);
+    let mut ns = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if !w.chars().all(|c| c.is_ascii_digit()) || (w.len() == 8 && year(&w[..4]) && month(&w[4..6]) && day(&w[6..])) {
+            i += 1;
+        } else if year(w) && words.get(i + 1).is_some_and(|m| month(m)) {
+            i += if words.get(i + 2).is_some_and(|d| day(d)) { 3 } else { 2 };
+        } else {
+            ns.push(words[i].clone());
+            i += 1;
+        }
+    }
+    for part in acceptance.split('#').skip(1) {
+        let n: String = part.chars().take_while(char::is_ascii_digit).collect();
+        if !n.is_empty() {
+            ns.push(n);
+        }
+    }
+    ns
+}
+
+/// A brief's name without its round words (`FIX<n>`, `FIXES`, `FOLLOWUP`,
+/// `FOLLOWUPS`, `CONT<n>`, `FINISH`, `FINAL`) or its `.md`.
+fn brief_stem(brief: &str) -> String {
+    let words = name_words(brief.strip_suffix(".md").or_else(|| brief.strip_suffix(".MD")).unwrap_or(brief));
+    let round = |w: &str| numbered(w, "FIX") || numbered(w, "CONT") || matches!(w, "FIXES" | "FOLLOWUP" | "FOLLOWUPS" | "FINISH" | "FINAL");
+    words.into_iter().filter(|w| !round(w)).collect::<Vec<_>>().join("_")
+}
+
+/// A fix round's parent launch in the dogfood log text: of `lane`'s builder
+/// rows that are base launches (not an explore and not a fix round, so a
+/// second round is capped from the PR's base launch, never from the first
+/// round's lowered or explored row), the latest that (1) has the PR number
+/// the fix brief names ([`pr_numbers`]) as its `pr` (`...#N`) or as a word of
+/// its brief's name, else (2) whose brief stem ([`brief_stem`]) is the fix
+/// brief's, else (3) the lane's last base row. Its `parent_match` says which
+/// (journal:TASK-JUDGE:0395: two PRs can share a lane).
+pub fn fix_parent(log: &str, lane: &str, brief: &str, acceptance: &str) -> Option<LastRow> {
+    let explore = |v: &Value| v["explore"].as_bool() == Some(true) || v["explore"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let base: Vec<(usize, Value)> = log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .enumerate()
+        .filter_map(|(i, l)| json::parse(l).ok().map(|v| (i, v)))
+        .filter(|(_, v)| v["lane"].as_str() == Some(lane) && row_kind(v) == BUILDER && !explore(v) && row_task(v) != FIX)
+        .collect();
+    let ns = pr_numbers(brief, acceptance);
+    let by_pr = |v: &Value| {
+        let pr = v["pr"].as_str().unwrap_or("");
+        let words = name_words(v["brief"].as_str().unwrap_or(""));
+        ns.iter().any(|n| pr.ends_with(&format!("#{n}")) || words.contains(n))
+    };
+    let stem = brief_stem(brief);
+    let by_stem = |v: &Value| brief_stem(v["brief"].as_str().unwrap_or("")) == stem;
+    let latest = |f: &dyn Fn(&Value) -> bool| base.iter().rev().find(|(_, v)| f(v));
+    let (how, (i, v)) =
+        latest(&by_pr).map(|r| ("pr", r)).or_else(|| latest(&by_stem).map(|r| ("stem", r))).or_else(|| base.last().map(|r| ("lane", r)))?;
+    let s = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    Some(LastRow {
+        row: i + 1,
+        pair: row_pair(v),
+        agent_id: s("agent_id"),
+        tool_use_id: s("tool_use_id"),
+        back_to: None,
+        parent_match: Some(how),
+    })
+}
+
+/// [`fix_parent`] for a launch, or why it cannot be had (as [`last_for`]).
+pub fn fix_parent_for(lane: Option<&str>, log: Option<&Path>, brief: &str, acceptance: &str) -> Result<LastRow, String> {
+    let lane = lane.ok_or("the launch has no `Lane:` line, so its parent launch cannot be found")?;
+    let log = log.ok_or("there is no dogfood log (orchestrate.judge.log) to find the parent launch in")?;
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    fix_parent(&text, lane, brief, acceptance).ok_or_else(|| format!("there is no base launch for lane {lane} in the dogfood log"))
 }
 
 /// The lane's last row for a launch, or why it cannot be had (the denial
@@ -340,17 +446,37 @@ pub fn due(since: usize, every: usize) -> bool {
 pub fn seed(log: &str) -> usize {
     let mut since = 0;
     for v in log.lines().filter_map(|l| json::parse(l).ok()).filter(|v| row_kind(v) == BUILDER) {
-        let legacy_climb = v["explore"].as_str().is_some_and(|s| {
-            let s = s.trim_start().to_ascii_lowercase();
-            s.strip_prefix("climb").is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
-        });
-        if legacy_climb || ["brandon_named", "speculative", "climb", "continue"].iter().any(|k| v[*k].as_bool() == Some(true)) {
-            continue;
+        if let Some(explore) = counted(&v) {
+            since = if explore { 0 } else { since + 1 };
         }
-        let explore = v["explore"].as_bool() == Some(true) || v["explore"].as_str().is_some_and(|s| !s.trim().is_empty());
-        since = if explore { 0 } else { since + 1 };
     }
     since
+}
+
+/// Whether a builder row was a counted routed launch, and if so whether it was an explore.
+fn counted(v: &Value) -> Option<bool> {
+    let legacy_climb = v["explore"].as_str().is_some_and(|s| {
+        let s = s.trim_start().to_ascii_lowercase();
+        s.strip_prefix("climb").is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    });
+    if legacy_climb || ["brandon_named", "speculative", "climb", "continue"].iter().any(|k| v[*k].as_bool() == Some(true)) {
+        return None;
+    }
+    Some(v["explore"].as_bool() == Some(true) || v["explore"].as_str().is_some_and(|s| !s.trim().is_empty()))
+}
+
+/// The per-task-kind counts of a dogfood log: each counted builder row
+/// ([`seed`]'s rows) under its [`row_task`].
+pub fn seed_kinds(log: &str) -> BTreeMap<String, KindCount> {
+    let mut kinds: BTreeMap<String, KindCount> = BTreeMap::new();
+    for v in log.lines().filter_map(|l| json::parse(l).ok()).filter(|v| row_kind(v) == BUILDER) {
+        if let Some(explore) = counted(&v) {
+            let k = kinds.entry(row_task(&v).to_string()).or_default();
+            k.routed += 1;
+            k.explored += usize::from(explore);
+        }
+    }
+    kinds
 }
 
 /// One score's counters under `orchestrate.judge.explore_every_by_score`.
@@ -371,6 +497,9 @@ pub struct Counter {
     pub since: usize,
     /// Per-score counters, for the scores that have run under a cadence.
     pub scores: BTreeMap<usize, ScoreCount>,
+    /// Per task kind, the counted launches and explores (`by_kind` in the
+    /// file; a file without it is seeded from the log, [`seed_kinds`]).
+    pub kinds: BTreeMap<String, KindCount>,
 }
 
 impl Counter {
@@ -393,7 +522,17 @@ impl Counter {
                 }
             }
         }
-        Counter { path, since, scores }
+        let kinds = match file.as_ref().and_then(|v| v["by_kind"].as_object()) {
+            Some(m) => m
+                .iter()
+                .map(|(k, v)| {
+                    let n = |f: &str| v[f].as_u64().unwrap_or(0) as usize;
+                    (k.to_string(), KindCount { routed: n("routed"), explored: n("explored") })
+                })
+                .collect(),
+            None => log.and_then(|l| std::fs::read_to_string(l).ok()).map_or_else(BTreeMap::new, |t| seed_kinds(&t)),
+        };
+        Counter { path, since, scores, kinds }
     }
 
     /// Counts one admitted launch and writes the file.
@@ -409,12 +548,22 @@ impl Counter {
             }
             None => self.since = if a.explore { 0 } else { self.since + 1 },
         }
+        if !a.task.kind.is_empty() {
+            let k = self.kinds.entry(a.task.kind.to_string()).or_default();
+            k.routed += 1;
+            k.explored += usize::from(a.explore);
+        }
+        let by_kind: BTreeMap<&str, BTreeMap<&str, usize>> =
+            self.kinds.iter().map(|(s, c)| (s.as_str(), BTreeMap::from([("routed", c.routed), ("explored", c.explored)]))).collect();
         let by_score: BTreeMap<String, BTreeMap<&str, usize>> =
             self.scores.iter().map(|(s, c)| (s.to_string(), BTreeMap::from([("since", c.since), ("routed", c.routed)]))).collect();
         let body = json::object(64, |w| {
             w.field("since_explore", &self.since);
             if !by_score.is_empty() {
                 w.field("by_score", &by_score);
+            }
+            if !by_kind.is_empty() {
+                w.field("by_kind", &by_kind);
             }
         });
         if let Err(e) = std::fs::write(&self.path, body) {
@@ -446,8 +595,140 @@ pub struct Admit {
     /// The score whose `explore_every_by_score` cadence this launch ran under (counted
     /// in that score's counters, not the default one).
     pub score_cadence: Option<usize>,
+    /// The launch's task kind and, for a fix round, its parent ([`Task`]).
+    pub task: Task,
     /// The context line for the launch.
     pub line: String,
+}
+
+/// The task kind of a fix round (a `FIX` or follow-up brief, or a `Judge: climb`).
+pub const FIX: &str = "fix";
+/// A brief writer's launch kind and task kind: not a builder kind, so never
+/// in [`TASK_KINDS`] and never counted (journal:TASK-JUDGE:0389).
+pub const BRIEF_WRITER: &str = "brief-writer";
+/// The pair every brief writer runs at (Brandon 2026-12-03, journal:TASK-JUDGE:0389).
+pub const BRIEF_WRITER_PAIR: (&str, &str) = ("haiku", "high");
+/// A pick's `source` when a rule pins it rather than the classifier scoring it.
+pub const PINNED: &str = "pinned";
+/// The task kinds the explore cadence spreads over (`task_kind`).
+pub const TASK_KINDS: [&str; 5] = [FIX, "build", "continuation", "research", "ship"];
+
+/// What a log row records of the launch's task: the kind the explore cadence
+/// is stratified by, and for a fix round its parent launch and the pick the
+/// classifier made before the fix-round class lowered it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Task {
+    /// One of [`TASK_KINDS`] (empty on a launch no kind was derived for).
+    pub kind: &'static str,
+    /// A fix round's parent: its PR's base launch's pair and run ([`fix_parent`]).
+    pub parent: Option<Continued>,
+    /// How the parent was found: `pr`, `stem` or `lane`.
+    pub parent_match: Option<&'static str>,
+    /// The classifier's pick, when the fix-round class lowered it.
+    pub lowered_from: Option<String>,
+}
+
+/// The cell a fix round routes at or below, from its parent's launched pair:
+/// one class under an opus or fable parent (opus -> sonnet/medium, fable ->
+/// opus/medium), otherwise the parent's own pair, capped at sonnet/medium
+/// (journal:TASK-JUDGE:0386: a lower class is fine for a round of fixes).
+pub fn fix_cell(parent: &(String, String)) -> (String, String) {
+    let own = |m: &str, e: &str| (m.to_string(), e.to_string());
+    match parent.0.as_str() {
+        "fable" => own("opus", "medium"),
+        "opus" => own("sonnet", "medium"),
+        _ if rank(parent) > rank(&own("sonnet", "medium")) => own("sonnet", "medium"),
+        _ => parent.clone(),
+    }
+}
+
+/// The task kind of a launch, from its brief's file name, its lane and its
+/// `Judge:` line. In order: a release lane or brief (`RELEASE`, `SHIP`) is a
+/// `ship`; a `Judge: climb` or a `FIX`/`FOLLOWUP` brief word is a `fix`; a
+/// `Judge: continue` or a `CONT<n>` word is a `continuation`; a `RESEARCH`,
+/// `AUDIT`, `SURVEY` or `INVESTIGATE` word is `research`; anything else is
+/// a `build`. A release continuation is a ship, a fix continuation a fix.
+/// A `FINISH` word (or one fused after a letter-digit prefix, `P3FINISH`)
+/// completes a PR begun earlier, a continuation as `CONT<n>` is. `RESUME`
+/// alone names a feature (a build), and `_FINAL` marks a brief's reviewed
+/// copy, so the rest of the name decides (journal:TASK-JUDGE:0395).
+pub fn task_kind(brief: &str, lane: &str, ask: &Ask) -> &'static str {
+    task_kind_of(brief, lane, matches!(ask, Ask::Climb(..)), matches!(ask, Ask::Continue(_)))
+}
+
+/// The upper-cased words of a brief's file name.
+fn name_words(brief: &str) -> Vec<String> {
+    let stem = brief.rsplit(['/', '\\']).next().unwrap_or(brief).to_ascii_uppercase();
+    stem.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// `w` is `p` followed by digits only (none at all included).
+fn numbered(w: &str, p: &str) -> bool {
+    w.strip_prefix(p).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// `FINISH`, or `FINISH` after a letters-then-digits prefix (`P3FINISH`).
+fn finish(w: &str) -> bool {
+    w.strip_suffix("FINISH").is_some_and(|p| {
+        let digits = p.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        p.is_empty() || (digits.len() < p.len() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+fn task_kind_of(brief: &str, lane: &str, climb: bool, cont: bool) -> &'static str {
+    let words = name_words(brief);
+    let has = |f: &dyn Fn(&str) -> bool| words.iter().any(|w| f(w.as_str()));
+    if lane.to_ascii_uppercase().contains("RELEASE") || has(&|w| matches!(w, "RELEASE" | "SHIP")) {
+        "ship"
+    } else if climb || has(&|w| numbered(w, "FIX") || matches!(w, "FIXES" | "FOLLOWUP" | "FOLLOWUPS")) {
+        FIX
+    } else if cont || has(&|w| numbered(w, "CONT") || finish(w)) {
+        "continuation"
+    } else if has(&|w| matches!(w, "RESEARCH" | "AUDIT" | "SURVEY" | "INVESTIGATE")) {
+        "research"
+    } else {
+        "build"
+    }
+}
+
+/// The task kind of a dogfood row: its `task_kind` field, else derived from
+/// its brief, lane and `climb`/`continue` flags as [`task_kind`] does.
+pub fn row_task(v: &Value) -> &'static str {
+    if row_kind(v) == BRIEF_WRITER {
+        return BRIEF_WRITER;
+    }
+    if let Some(k) = v["task_kind"].as_str().and_then(|k| TASK_KINDS.iter().find(|t| **t == k)) {
+        return k;
+    }
+    task_kind_of(
+        v["brief"].as_str().unwrap_or(""),
+        v["lane"].as_str().unwrap_or(""),
+        v["climb"].as_bool() == Some(true),
+        v["continue"].as_bool() == Some(true),
+    )
+}
+
+/// Launches of one task kind the explore counter has counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KindCount {
+    /// Counted routed launches of the kind (explore launches included).
+    pub routed: usize,
+    /// Of them, explore launches.
+    pub explored: usize,
+}
+
+/// Whether a due explore may fall on a launch of task kind `task`: only a kind
+/// whose explored share of its own launches is at or below the overall share
+/// (`explored_k * routed_all <= explored_all * routed_k`), or a kind with no
+/// launches yet, so each kind is explored at about the same rate
+/// (journal:TASK-JUDGE:0386, 0395). Rates, not counts: equal counts would
+/// leave a common kind exploring mostly through the overdue escape.
+/// `overdue` (a whole extra cadence has passed since the last explore)
+/// allows any kind, so a rare kind cannot hold the explores off for good.
+pub fn spread_allows(task: &str, kinds: &BTreeMap<String, KindCount>, overdue: bool) -> bool {
+    let mine = kinds.get(task).copied().unwrap_or_default();
+    let (routed, explored) = kinds.values().fold((0, 0), |(r, x), k| (r + k.routed, x + k.explored));
+    overdue || mine.routed == 0 || mine.explored * routed <= explored * mine.routed
 }
 
 /// The run a `Judge: continue` launch continues: the lane's last row.
@@ -499,17 +780,52 @@ pub struct Ctx<'a> {
     /// (`orchestrate.judge.explore_every_by_score`).
     pub by_score: BTreeMap<usize, (crate::taskjudge::ScoreCadence, ScoreCount)>,
     /// The lane's last dogfood row, or why it cannot be had ([`last_for`]);
-    /// read for a climb or a continue only.
+    /// read for a climb or a continue only; for a fix round, its parent
+    /// launch ([`fix_parent_for`]).
     pub last: Result<LastRow, String>,
     /// The speculative rule's pair, when the rule is on and the brief says
     /// `Acceptance: none named`.
     pub speculative: Option<&'a (String, String)>,
+    /// The launch's task kind ([`task_kind`]); a [`FIX`] launch also needs
+    /// `last` (its parent, [`fix_parent`]).
+    pub task: &'static str,
+    /// Per task kind, the launches and explores the counter has seen.
+    pub kinds: BTreeMap<String, KindCount>,
 }
 
 /// The verdict on a builder launch: `Ok` with its row facts, or `Err` with
 /// the denial text (which names the pick and the explore state).
 /// `scored` is the classifier's pick or why it has none.
+///
+/// A fix round (`ctx.task`, [`FIX`]) with no Brandon-named, speculative,
+/// climb or continue line is routed at or below its parent launch's launched
+/// cell ([`fix_cell`]; the parent is its PR's base launch, [`fix_parent`]) before the
+/// cadence runs, so its explore is a rung below that. The classifier's own
+/// pick, the parent and the task kind go to the row ([`Task`]).
 pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, model: &str, effort: &str, ctx: &Ctx) -> Result<Admit, String> {
+    let mut task = Task { kind: ctx.task, ..Task::default() };
+    let mut scored = scored;
+    if ctx.task == FIX && ctx.speculative.is_none() && matches!(ask, Ask::Plain | Ask::Explore | Ask::ExploreAt(..)) {
+        if let (Ok(p), Ok(last)) = (&mut scored, &ctx.last) {
+            if let Some(lp) = &last.pair {
+                task.parent = Some(Continued { pair: Some(pair(lp)), run: last.agent_id.clone().or_else(|| last.tool_use_id.clone()) });
+                task.parent_match = last.parent_match;
+                let cap = fix_cell(lp);
+                let cur = (p.model.clone(), p.effort.clone());
+                if rank(&cur) > rank(&cap) {
+                    task.lowered_from = Some(pair(&cur));
+                    (p.model, p.effort) = cap;
+                }
+            }
+        }
+    }
+    decide_inner(scored, map, ask, model, effort, ctx).map(|mut a| {
+        a.task = task;
+        a
+    })
+}
+
+fn decide_inner(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, model: &str, effort: &str, ctx: &Ctx) -> Result<Admit, String> {
     let (m, e) = launched(model, effort);
     let shown = format!(
         "{}/{}",
@@ -539,6 +855,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             unavailable,
             line,
             score_cadence: None,
+            task: Task::default(),
         });
     }
     if let Ask::Malformed(marker, text) = ask {
@@ -597,6 +914,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             unavailable,
             line,
             score_cadence: None,
+            task: Task::default(),
         });
     }
     // With no pick a continuation cannot be re-judged: it keeps the continued
@@ -630,6 +948,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             unavailable,
             line,
             score_cadence: None,
+            task: Task::default(),
         });
     }
     let Some(p) = pick else {
@@ -645,7 +964,9 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
         Some((c, n)) => (n.since, c.every, Some(p.score)),
         None => (ctx.since, ctx.every, None),
     };
-    let is_due = due(since, every);
+    let cadence_due = due(since, every);
+    let spread = spread_allows(ctx.task, &ctx.kinds, since + 1 >= 2 * every);
+    let is_due = cadence_due && spread;
     let cadence = match (own, ctx.by_score.get(&p.score)) {
         (Some((c, n)), _) => format!(" [score {} cadence: every {}, {} of {} launches left]", p.score, c.every, c.launches - n.routed, c.launches),
         (None, Some((c, _))) => format!(" [default cadence: every {}; the score {} cadence is spent after {} launches]", ctx.every, p.score, c.launches),
@@ -653,6 +974,11 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
     };
     let expl = if cont.is_some() {
         "a continuation is not an explore (the counter is unchanged)".to_string()
+    } else if cadence_due && !spread {
+        format!(
+            "the explore launch is due but spread over task kinds: {} launches are explored above the overall rate, so it falls on a less-explored kind (it stays due){cadence}",
+            ctx.task
+        )
     } else {
         explore_text(map, &want, since, every) + &cadence
     };
@@ -728,6 +1054,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             unavailable: None,
             line,
             score_cadence: None,
+            task: Task::default(),
         });
     }
     if let Ask::ExploreAt(xm, xe) = ask {
@@ -757,13 +1084,26 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
             unavailable: None,
             line,
             score_cadence: applied,
+            task: Task::default(),
         });
     }
     if *ask == Ask::Explore {
         return match (&below, is_due) {
             (Some(r), true) if ok(r) => {
                 let line = format!("atlas judge (enforced): explore launch at {} ({head}); counter reset{cadence}.", pair(r));
-                Ok(Admit { pick: Some(p), launched: shown, explore: true, brandon_named: false, speculative: false, climb: false, continued: None, unavailable: None, line, score_cadence: applied })
+                Ok(Admit {
+                    pick: Some(p),
+                    launched: shown,
+                    explore: true,
+                    brandon_named: false,
+                    speculative: false,
+                    climb: false,
+                    continued: None,
+                    unavailable: None,
+                    line,
+                    score_cadence: applied,
+                    task: Task::default(),
+                })
             }
             (Some(r), true) => Err(format!("atlas judge (enforced): an explore launch runs at exactly {}, one rung below the pick, but the launch asks {shown}{missing}; {head}.", pair(r))),
             _ => Err(format!("atlas judge (enforced): `Judge: explore` but {expl}; {head}. Launch at {} without the explore line.", pair(&want))),
@@ -817,6 +1157,7 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
         unavailable: None,
         line,
         score_cadence: applied,
+        task: Task::default(),
     })
 }
 
@@ -825,7 +1166,8 @@ pub fn decide(scored: Result<ClassPick, String>, map: &RulesMap, ask: &Ask, mode
 /// pick. A builder is a launch [`crate::orchestrate::classify_source`] holds
 /// as one by its `Kind:` line, its `subagent_type` map or worktree
 /// isolation; a reviewer or research launch named only by its type map is
-/// that kind; anything else is [`crate::taskjudge::launch_kind`]'s. Two
+/// that kind; anything else is [`crate::taskjudge::launch_kind`]'s.
+/// A brief writer, by its `Kind:` line or its type, is [`BRIEF_WRITER`]. Two
 /// guesses are not made (S4): a `fork` is `other` (it inherits its parent's
 /// model, so no pair can be held, whatever its `Kind:` line), and an Explore
 /// or Plan agent with no `Kind:` line is `other`, not research. A launch
@@ -840,8 +1182,9 @@ pub fn kind_of(s: &crate::orchestrate::OrchSettings, brief: &str, ty: &str, isol
             "other"
         }
         (Kind::Builder, KindSource::Line | KindSource::Type | KindSource::Worktree) => BUILDER,
+        (Kind::BriefWriter, KindSource::Line | KindSource::Type) => BRIEF_WRITER,
         (Kind::Reviewer, KindSource::Type) => "reviewer",
-        (Kind::Research | Kind::BriefWriter, KindSource::Type) => "research",
+        (Kind::Research, KindSource::Type) => "research",
         _ => crate::taskjudge::launch_kind(brief),
     }
 }
@@ -892,7 +1235,19 @@ pub fn decide_other(kind: &str, scored: Result<ClassPick, String>, ask: &Ask, mo
         Err(why) => (None, Some(why)),
     };
     let admit = |pick, unavailable, brandon_named, line| {
-        Ok(Admit { pick, launched: shown.clone(), explore: false, brandon_named, speculative: false, climb: false, continued: None, unavailable, line, score_cadence: None })
+        Ok(Admit {
+            pick,
+            launched: shown.clone(),
+            explore: false,
+            brandon_named,
+            speculative: false,
+            climb: false,
+            continued: None,
+            unavailable,
+            line,
+            score_cadence: None,
+            task: Task::default(),
+        })
     };
     match ask {
         Ask::BrandonNamed(bm, be) => {
@@ -923,7 +1278,11 @@ pub fn decide_other(kind: &str, scored: Result<ClassPick, String>, ask: &Ask, mo
         return admit(None, unavailable, false, line);
     };
     let want = (p.model.clone(), p.effort.clone());
-    let head = format!("the pick is {} (demand score {}, {})", pair(&want), p.score, p.source);
+    let head = if p.source == PINNED {
+        format!("the pick is {} (pinned for a {kind}, journal:TASK-JUDGE:0389)", pair(&want))
+    } else {
+        format!("the pick is {} (demand score {}, {})", pair(&want), p.score, p.source)
+    };
     if kind == "other" {
         let line = format!("atlas judge (enforced): other launch at {shown} logged, not held to the pick; {head}.");
         return admit(Some(p), None, false, line);
@@ -944,6 +1303,21 @@ pub fn decide_other(kind: &str, scored: Result<ClassPick, String>, ask: &Ask, mo
     admit(Some(p), None, false, String::new())
 }
 
+/// The verdict on a brief-writer launch: its pick is [`BRIEF_WRITER_PAIR`]
+/// with no classifier and no brief read (the brief does not exist yet when
+/// its writer launches), held as [`decide_other`] holds a pick: that pair is
+/// admitted, any other is denied naming it, `Judge: explore` and `Judge:
+/// climb` are denied, and `Judge: brandon-named <pair>` is honoured. The row
+/// logs task kind [`BRIEF_WRITER`]; it never moves the explore counter.
+pub fn decide_brief_writer(ask: &Ask, model: &str, effort: &str) -> Result<Admit, String> {
+    let (m, e) = BRIEF_WRITER_PAIR;
+    let pin = ClassPick { score: 0, source: PINNED, model: m.to_string(), effort: e.to_string() };
+    decide_other(BRIEF_WRITER, Ok(pin), ask, model, effort).map(|mut a| {
+        a.task.kind = BRIEF_WRITER;
+        a
+    })
+}
+
 /// The dogfood log row for an admitted launch, in the log's own format:
 /// `outcome` null until the review lands, `agent_id` null until the
 /// agent starts (filled by [`fill_agent`]).
@@ -954,7 +1328,7 @@ pub fn row(ts: &str, lane: &str, kind: &str, brief: &str, a: &Admit, tool_use_id
             .field("lane", lane)
             .field("kind", kind)
             .field("brief", brief)
-            .field("score", &pick.map(|p| p.score))
+            .field("score", &pick.filter(|p| p.source != PINNED).map(|p| p.score))
             .field("source", &pick.map(|p| p.source))
             .field("pick", &pick.map(|p| format!("{}/{}", p.model, p.effort)))
             .field("launched", a.launched.as_str())
@@ -965,6 +1339,11 @@ pub fn row(ts: &str, lane: &str, kind: &str, brief: &str, a: &Admit, tool_use_id
             .field("continue", &a.continued.is_some())
             .field("continued_pair", &a.continued.as_ref().and_then(|c| c.pair.clone()))
             .field("continued_run", &a.continued.as_ref().and_then(|c| c.run.clone()))
+            .field("task_kind", &(!a.task.kind.is_empty()).then_some(a.task.kind))
+            .field("parent_pair", &a.task.parent.as_ref().and_then(|c| c.pair.clone()))
+            .field("parent_run", &a.task.parent.as_ref().and_then(|c| c.run.clone()))
+            .field("parent_match", &a.task.parent.as_ref().and(a.task.parent_match))
+            .field("classifier_pick", &a.task.lowered_from)
             .field("classifier_unavailable", &a.unavailable)
             .field("judged_before_launch", &true)
             .field("outcome", &Value::Null)
@@ -1024,4 +1403,23 @@ pub fn owed(log: &str) -> Vec<String> {
             v["outcome"].is_null().then(|| format!("dogfood row {} {}{kind} (outcome owed)", i + 1, v["lane"].as_str().unwrap_or("?")))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pr_numbers;
+
+    #[test]
+    fn pr_numbers_ignores_dates() {
+        for name in ["BRIEF_486_FIX1_2026-12-03.md", "BRIEF_486_FIX1_20261203.md", "BRIEF_486_FIX1_2026-12.md"] {
+            assert_eq!(pr_numbers(name, "Acceptance: none"), ["486"], "{name}");
+            assert_eq!(pr_numbers(name, "Acceptance: #486 stays green"), ["486", "486"], "{name}");
+        }
+        assert_eq!(pr_numbers("BRIEF_479_FIX2.md", ""), ["479"]);
+        // A #N is never filtered, even one that reads as a year.
+        assert_eq!(pr_numbers("BRIEF_X.md", "Acceptance: #2026, #12"), ["2026", "12"]);
+        // A word that is not a date stays a PR number.
+        assert_eq!(pr_numbers("BRIEF_2026_13_40.md", ""), ["2026", "13", "40"]);
+        assert_eq!(pr_numbers("BRIEF_19991203.md", ""), ["19991203"]);
+    }
 }

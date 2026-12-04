@@ -322,9 +322,10 @@ pub fn meta_session(params: &Value) -> Option<String> {
 }
 
 /// The `initialize` capabilities of a profile: the same for every profile
-/// today (L3-Q5 a; L4 adds `prompts` here).
+/// today (L3-Q5 a; L4 adds `prompts` here). `listChanged` is declared so a
+/// client acts on the notice a hot swap sends (#191).
 pub fn capabilities(_profile: Profile) -> Value {
-    json!({"tools": {"listChanged": false}, "resources": {}})
+    json!({"tools": {"listChanged": true}, "resources": {}})
 }
 
 /// The `initialize` instructions of a profile, from the server's own: the

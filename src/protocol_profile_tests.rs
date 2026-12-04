@@ -96,7 +96,7 @@ fn instructions_and_capabilities_are_unchanged() {
     for client in ["zed", "claude-code"] {
         let r = init(&mut s, Some(client));
         assert_eq!(r["instructions"].as_str(), Some(crate::hidden::scrub(&today).as_ref()), "{client}");
-        assert_eq!(r["capabilities"].to_string(), r#"{"tools":{"listChanged":false},"resources":{}}"#, "{client}");
+        assert_eq!(r["capabilities"].to_string(), r#"{"tools":{"listChanged":true},"resources":{}}"#, "{client}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

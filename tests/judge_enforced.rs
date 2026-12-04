@@ -57,7 +57,10 @@ fn routed(n: usize) -> String {
 #[test]
 fn a_mismatch_and_a_missing_effort_are_denied_with_the_pick_named_and_write_no_row() {
     let f = fx("judge-enf-deny", JudgeMode::Enforced, "");
-    let mut h = Hooks::open(f.s.clone()).unwrap();
+    // The judge's own lines only, without guided mode's first-run card.
+    let mut s = f.s.clone();
+    s.orchestrate.guided = false;
+    let mut h = Hooks::open(s).unwrap();
     let a = launch(&mut h, &f.prompt, "opus", Some("medium"), "t1");
     let deny = a.deny.expect("a mismatch is denied");
     assert!(deny.contains("the pick is opus/high") && deny.contains("effort \"high\""), "{deny}");
@@ -263,4 +266,24 @@ fn the_judge_line_is_its_own_line() {
     let at = a.context.find("atlas judge (enforced)").expect("the judge line");
     assert!(!a.context.starts_with('\n'), "{:?}", a.context);
     assert!(at == 0 || a.context.as_bytes()[at - 1] == b'\n', "{:?}", a.context);
+}
+
+/// Guided mode (on by default) under the enforced judge: a denied launch
+/// gets no first-run card and does not use it up; the admitted launch gets
+/// the judge line and then the card, once.
+#[test]
+fn the_guided_card_rides_only_an_admitted_launch_under_the_enforced_judge() {
+    let f = fx("judge-enf-guided", JudgeMode::Enforced, &routed(4));
+    let mut h = Hooks::open(f.s.clone()).unwrap();
+    // The explore launch is due, so the pick itself is denied.
+    let a = launch(&mut h, &f.prompt, "opus", Some("high"), "g1");
+    assert!(a.deny.as_deref().is_some_and(|d| d.contains("explore launch is due")), "{a:?}");
+    assert_eq!(a.context.matches(atlas::hooks::GUIDED_CARD).count(), 0, "{}", a.context);
+    let p = format!("{}\nJudge: explore", f.prompt);
+    let b = launch(&mut h, &p, "opus", Some("medium"), "g2");
+    assert!(b.deny.is_none(), "{b:?}");
+    let judge = b.context.find("atlas judge (enforced)").expect("the judge line");
+    let card = b.context.find(atlas::hooks::GUIDED_CARD).expect("the card");
+    assert!(judge < card, "the judge line, then the card: {}", b.context);
+    assert_eq!(b.context.matches(atlas::hooks::GUIDED_CARD).count(), 1, "{}", b.context);
 }

@@ -406,6 +406,63 @@ a read-only setup never touches it. A set write variable that is empty or unset 
   project's permission, the allow-list) without claiming one cause. Refusals and failures print to stderr; a success to
   stdout.
 
+## Status follows the journal
+
+A brief that carries a `Ticket: PROJ-123` line in its header block (the paragraph with `Kind:` and `Lane:`, in the
+first 40 lines; several keys on a line or several lines are fine, a malformed word is dropped) links its lane to
+those issues. A `Ticket:` line in a fenced example, a quote (`> Ticket: ...`) or a later paragraph of prose links
+nothing. atlas keeps the keys as `ticket:` meta on the lane's launch, brief and queued entries, and then moves the
+issues itself when the lane's journal says something happened:
+
+| Event | Moves | to |
+| --- | --- | --- |
+| a launch, or a `brief` entry | its own `Ticket:` issues (a brief with none: the lane's) | `sync.in_progress` |
+| a `commit` entry that starts `pr:` (or has a `pr:` meta line) | the lane's issues, sub-lanes included | `sync.in_review` |
+| a `commit` entry that records a merged PR: `pr:REF merged ...` or `merged #N` / `merged pr:REF` | the lane's issues, sub-lanes included | `sync.done` |
+| a `queue: KEY done` entry (`atlas queue done KEY` writes one) | the issues linked to KEY only | `sync.done` |
+
+A commit that only starts with "merge" (`merge main into my-branch`, `mergeable`) moves nothing. The issues linked
+to a queue item are its own (`Ticket:` on the queued entry) and those of the briefs and launches whose `Queue:`
+line names it; with none linked, those of the item's own lane (not its sub-lanes). Neither the lane that wrote the
+`queue: KEY done` line nor the other items of the lane family move. A merge still moves every issue of the lane and
+its sub-lanes, so give a sub-lane its own `Ticket:` line only when its PR closes that issue.
+
+```json
+"sync": {"dry_run": true, "in_progress": "In Progress", "in_review": "In Review", "done": "Done"}
+```
+
+A lane with no `Ticket:` line does nothing, and so does an event with no status named. Each move is a `transition`
+write, so everything under Writes applies: the `writes.jira.PROJECT` allow-list must include `transition`, the write
+token is read only when something is sent, and a 5xx re-reads the status before any retry.
+
+- **Dry-run first.** `sync.dry_run` is true unless set false: atlas reads the issue, journals one note under the lane
+  (`track sync PROJ-123 -> In Review: dry-run, nothing sent (pr)`) and sends nothing.
+- **Idempotent.** An issue already in the target status, in a later status the section names, or in any done status
+  category is left alone, with nothing sent and nothing journaled. A relaunch or a second `pr:` entry costs one read.
+- **Journaled.** An applied move is journaled under the lane like any write (its ticket key in the title); a dry run
+  and a failure each leave one note with the key.
+- **Off every hook and tool call.** A launch hook or a journal call only queues the event: one small file in the
+  spool beside the memory store (`<store>.track-sync/`), no network and no store write: one file create, about
+  0.35 ms on a Windows desktop.
+  A sender sends it later: a detached `atlas track sync --drain` (command line atlas; the server itself never
+  calls Jira). The atlas server (which takes the hooks and the journal calls) starts it from a background thread,
+  one at a time, and starts another while events remain, so the hook or call pays only for that thread's start;
+  any other process (a command hook not served by the server, `atlas queue done`) starts it at once, which costs
+  that process one process start. Nothing waits on the sender. Per issue it costs what
+  `atlas track transition` does: a status read and a transitions read (both in a dry run too) and, when live, one
+  POST, each with the usual `timeout_s`, `max_retries` and `max_wait_s`, so a slow or failing Jira delays only the
+  move, never a launch or a journal answer. Each event file is claimed before it is sent, so two senders never send
+  one twice; a sender that dies leaves its claim, which is sent again after an hour. `atlas track sync --drain`
+  sends whatever is queued by hand. The server starts another sender at once only after one claimed an event;
+  when a file stays (cannot be parsed, or cannot be renamed) it waits 1 s, 2 s, 4 s and so on up to 60 s, so a stuck
+  file costs about one process start a minute at most, and while one is stuck a new event can wait up to 60 s
+  for its sender. A file that never parses (older than a minute) is moved to `bad/` beside the spool and journaled
+  once with its name under the `TRACK-SYNC` lane (no lane is recoverable from it, so the first such note creates
+  that lane in the store); one that cannot be renamed is skipped and reported once under its own lane. The
+  `.stuck` marker that records the report is removed when the file goes.
+- **Reported in the journal.** A refusal (allow-list, read-only setup) or a failed send is one journal note under
+  the lane (`track sync PROJ-123 -> In Review: not moved (...)`), with the key; the entry or launch is never touched.
+
 ## Cost against the Atlassian MCP
 
 The Atlassian MCP tool replies are the whole resource (the comment with its author and avatar URLs, the issue, the full

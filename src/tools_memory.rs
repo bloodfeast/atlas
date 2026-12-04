@@ -414,7 +414,7 @@ impl Server {
         let bpt = m.settings.bytes_per_token;
         let lane_budget = m.settings.recall.lane_budget_tokens;
         let anchors = m.settings.recall.pointer_anchors;
-        let rules = m.settings.recall.rules;
+        let rules = m.settings.recall.query_rules();
         let min_terms = m.settings.recall.min_terms;
         let has_exports = m.settings.export_dir.is_some() && !m.settings.exports.is_empty();
         let store = m.store.as_ref().ok_or_else(|| Error::Db("store".into()))?;
@@ -463,7 +463,12 @@ impl Server {
             }
             return Ok(out);
         }
-        if let Some(l) = opt_str(a, "lane")? {
+        // `lane` alone is that lane's view. With a `query` it is the asking
+        // agent's lane, which the live query's hits rank first (see below); with
+        // `memory.rules` set (the off switch) it is the lane's view as it was.
+        let lane = opt_str(a, "lane")?;
+        let live_query = rules == crate::memory::rules::Mode::Live && !a.get("query").is_none_or(Value::is_null);
+        if let Some(l) = lane.filter(|_| !live_query) {
             let budget = (opt_uint(a, "budget_tokens", lane_budget, 100_000)? as f64 * bpt) as usize;
             let t = recall::lane(store, l, budget)?;
             return Ok(if t.is_empty() { format!("lane {l}: no journal or handoff records\n") } else { t });
@@ -479,24 +484,29 @@ impl Server {
         // One past the limit, to know whether the limit cut anything. Zero stays
         // what it was: no limit but the search's own window.
         let cap = if limit == 0 { crate::memory::UNLIMITED_ROWS } else { limit };
-        let mut raw = store.search_with(&terms, kind, scope, cap + 1, rules)?;
-        let past_limit = raw.len() > cap;
-        raw.truncate(cap);
-        let mut hits: Vec<(crate::memory::Head, f64)> = Vec::with_capacity(raw.len());
+        let mut hits: Vec<(crate::memory::Head, f64)> = Vec::new();
         let mut tags: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
         let mut sure: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        if live {
+        let past_limit = if live {
+            // The lane a call with both `query` and `lane` asks from: its
+            // records come first. Without one the answer is ranked as before.
             let need = min_terms.min(terms.len().max(1));
-            for x in crate::memory::rules::live_hits(store, raw, &terms, kind, scope, need)? {
+            let (found, past) = crate::memory::rules::live_recall(store, &terms, kind, scope, need, lane, cap)?;
+            for x in found {
                 if x.sure {
                     sure.insert(x.head.rid);
                 }
                 tags.insert(x.head.rid, x.tags);
                 hits.push((x.head, x.score));
             }
+            past
         } else {
+            let mut raw = store.search_with(&terms, kind, scope, cap + 1, rules)?;
+            let past = raw.len() > cap;
+            raw.truncate(cap);
             hits.extend(raw.into_iter().map(|(h, score, _)| (h, score)));
-        }
+            past
+        };
         // A query that asks for a rule gets the managed records (rules and
         // memories) first, in their own order, so the governing rule leads
         // whole even where journal measurements that repeat its words
@@ -814,6 +824,8 @@ impl Server {
                         None if entry == crate::reviews::ENTRY => with_newline(crate::reviews::canonical_meta(review_meta)),
                         None => opt_str(a, "meta")?.map(|s| with_newline(s.to_string())).unwrap_or_default(),
                     };
+                    // A brief's `Ticket:` line is kept as `ticket:` meta (project tracking sync).
+                    let meta = crate::trackers::sync::with_tickets(meta, entry, text);
                     if entry == crate::questions::ENTRY {
                         crate::questions::check_defer(&open_qs, &meta, &refs).map_err(Error::InvalidArgument)?;
                     }
@@ -1024,6 +1036,17 @@ impl Server {
             let index = settings.exports.iter().find(|e| e.name == USER).map_or("MEMORY.md", |e| e.index.as_str());
             let store = self.mem()?.store.as_ref().ok_or_else(|| Error::Db("store".into()))?;
             out.push_str(&write_user_layer(store, dir, index, &key, &old)?);
+        }
+        // Project tracking sync: a lane event moves its tickets. Only queued
+        // here, after the entry is committed; the sender runs apart and never
+        // holds the tool call.
+        if name == "journal" && opt_str(a, "amend")?.is_none() {
+            if let Some(t) = settings.trackers.as_ref().filter(|t| t.sync.is_some()) {
+                let (lane, entry, text) = (arg_nonblank(a, "lane")?, arg_str(a, "entry")?, arg_str(a, "text")?);
+                if let Some(p) = crate::trackers::sync::pending_of(lane, entry, text, opt_str(a, "meta")?.unwrap_or("")) {
+                    crate::trackers::sync::queue_event(t, &settings.store, &p);
+                }
+            }
         }
         out.push_str(&self.after_write(&written.key)?);
         Ok(out)

@@ -80,6 +80,15 @@ jobs:
             ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}/target
           key: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+      # Keep the dependencies, drop the workspace's own builds. A release
+      # changes the version, so every atlas and xtask artifact gets a new
+      # hash; without this each main save carried every earlier release's
+      # test binaries too. Measured on Windows: dependencies 0.07 GiB, one
+      # workspace build 2.6 GiB (half of it PDBs), and v0.16.0 restored
+      # 3.4 GB compressed, enough stale copies to fill the 16 GB Dev Drive.
+      - name: Drop stale workspace builds
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
+        run: cargo clean --locked --profile ci -p atlas -p xtask
       # A prebuilt nextest, its sha256 pinned here (the release's own .sha256
       # files agree); never built from source.
       - name: Install cargo-nextest

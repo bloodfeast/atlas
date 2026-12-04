@@ -211,7 +211,8 @@ CREATE TABLE IF NOT EXISTS hook_inject(
     fts REAL,
     cos REAL,
     bytes INTEGER NOT NULL,
-    read INTEGER NOT NULL
+    read INTEGER NOT NULL,
+    hash TEXT
 );
 CREATE INDEX IF NOT EXISTS hook_inject_session ON hook_inject(session, agent);
 CREATE INDEX IF NOT EXISTS hook_inject_agent ON hook_inject(agent);
@@ -1023,6 +1024,35 @@ pub fn log_read(conn: &Connection, returned: usize, replaced: usize, at: &ReadAt
         }
         Ok(())
     })
+}
+
+/// Adds `hook_inject.hash` (the hash a Binding line was sent at,
+/// RESUME-DELTA) to a table made before it; nothing when it is there.
+///
+/// # Errors
+///
+/// [`crate::Error::Db`].
+pub fn add_inject_hash(conn: &Connection) -> Result<()> {
+    let mut st = conn.prepare("SELECT name FROM pragma_table_info('hook_inject')")?;
+    let have: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    if !have.is_empty() && !have.iter().any(|c| c == "hash") {
+        alter_inject_hash(conn)?;
+    }
+    Ok(())
+}
+
+/// The `ALTER` of [`add_inject_hash`]. Another process that read the
+/// table at the same time may have added the column first (N1 of #479):
+/// its "duplicate column" is the column being there, not an error.
+fn alter_inject_hash(conn: &Connection) -> Result<()> {
+    let r = crate::store::guarded(conn, || {
+        conn.execute_batch("ALTER TABLE hook_inject ADD COLUMN hash TEXT")?;
+        Ok(())
+    });
+    match r {
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        r => r,
+    }
 }
 
 /// The columns [`log_read`] adds to a `token_log` made before E4.
@@ -2541,5 +2571,15 @@ let Over = overflow;
         )
         .unwrap();
         assert_eq!(trimmed_from(&conn).unwrap(), None);
+    }
+
+    /// N1 of #479: two processes that both read `hook_inject` without its
+    /// `hash` column both add it; the second's "duplicate column" is the
+    /// column being there, so it still logs.
+    #[test]
+    fn a_second_add_of_the_hash_column_is_no_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE hook_inject(id INTEGER PRIMARY KEY, hash TEXT);").unwrap();
+        alter_inject_hash(&conn).unwrap();
     }
 }

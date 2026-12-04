@@ -46,11 +46,18 @@ pub struct RecallSettings {
     pub pointer_anchors: bool,
     /// Context selection of what the hooks inject (see [`super::select`]).
     pub select: super::select::Select,
-    /// `memory.rules`, experimental and off by default: what recall does with rules and memories (see
-    /// [`super::rules::Mode`]).
+    /// `memory.rules`, experimental and off by default: what the hooks and the
+    /// sync do with rules and memories (see [`super::rules::Mode`]).
     pub rules: super::rules::Mode,
+    /// Whether `memory.rules` is set at all. Unset, the `recall` tool's query
+    /// answers live ([`RecallSettings::query_rules`]); `false` is today's
+    /// answer, the off switch.
+    pub rules_set: bool,
     /// What a subagent is given at its start (`recall.subagent_context`).
     pub subagent_context: SubagentContext,
+    /// Whether `recall.subagent_context` is set at all: the no-compiler
+    /// warning is for a `"binding"` the user set, not the default.
+    pub subagent_context_set: bool,
     /// `recall.richer_binding`: whether the Binding's handoff line names
     /// the handoffs it replaces ([`crate::binding::compile_as`]). On by
     /// default (journal:ATLAS-V03:0548); off gives the Binding as it was.
@@ -66,14 +73,19 @@ pub struct RecallSettings {
 /// AB-2 arms of the brief-only design).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentContext {
-    /// Today's (the default): the views of the lanes its brief names, the
-    /// project graph's lines for the repositories it names, and pointers.
-    #[default]
+    /// The opt-out to the views of the lanes its brief names, the project
+    /// graph's lines for the repositories it names, and pointers (the
+    /// default before "binding"; also the "binding" fallback).
     Recall,
-    /// Only the Binding block of the lane its brief declares, compiled at
-    /// launch and matched to the agent by its launch's tool use id; no lane
-    /// view and no pointers. The whole answer is at most
-    /// [`crate::hooks::SUBAGENT_CONTEXT_CHARS`] characters.
+    /// The default: only the Binding block of the lane its brief declares
+    /// (or of the keys it names, with no lane), compiled at launch and
+    /// matched to the agent by its launch's tool use id; no lane view and
+    /// no pointers. A Binding answer is at most
+    /// [`crate::hooks::SUBAGENT_CONTEXT_CHARS`] characters. When the
+    /// Binding would be empty (no lane and no keys, no compiler set, or an
+    /// empty block), the agent is given the [`SubagentContext::Recall`]
+    /// answer instead.
+    #[default]
     Binding,
     /// Nothing of the lane or the store (orchestration lines stay).
     Off,
@@ -102,6 +114,20 @@ pub struct PullSettings {
 }
 
 impl RecallSettings {
+    /// The mode `recall {query}` answers in: [`super::rules::Mode::Live`] (a
+    /// hit on a replaced ruling is answered by its successor, tagged with the
+    /// title it replaces, and an asking lane's records come first) when
+    /// `memory.rules` is unset, else the setting. This is the default recall
+    /// (journal:ATLAS-V03:0594); the hooks and the sync keep reading
+    /// [`RecallSettings::rules`], so unset leaves them as they were.
+    pub fn query_rules(&self) -> super::rules::Mode {
+        if self.rules_set {
+            self.rules
+        } else {
+            super::rules::Mode::Live
+        }
+    }
+
     /// The gate these settings describe.
     pub fn gate(&self, hybrid: bool) -> super::recall::Gate {
         let fts_floor = if hybrid { self.hybrid_fts_floor } else { self.fts_floor };
@@ -385,7 +411,9 @@ impl Settings {
                 prompt_pointers: r.prompt_pointers.unwrap_or(DEFAULT_PROMPT_POINTERS),
                 pointer_anchors: r.pointer_anchors.unwrap_or(DEFAULT_POINTER_ANCHORS),
                 rules: super::rules::Mode::of(m.rules),
+                rules_set: m.rules.is_some(),
                 subagent_context: r.subagent_context.unwrap_or_default(),
+                subagent_context_set: r.subagent_context.is_some(),
                 richer_binding: r.richer_binding.unwrap_or(true),
                 main_lane_bytes: r.main_lane_bytes.unwrap_or(0),
                 select: {
