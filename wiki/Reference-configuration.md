@@ -99,12 +99,17 @@ that text ([[Memory and rule files]]).
 
 ## Settings worth knowing
 
+- `project_tracking.atlassian.sync`: off until it names a status for an event. Its `dry_run` is on until you set
+  it false, so a first run only journals what it would move; set `writes.jira.PROJECT` to include `transition`
+  and name your workflow's statuses (see [[Project tracking]], "Status follows the journal").
+
 - `recall.*`: floors calibrated on a long-running store. Start with them, and recalibrate on your own store if
   recall is too chatty or too quiet.
 - `orchestrate.resources`: the example's `{"gpu": 1, "compile": 1}` are the defaults. Size them to your
   machine: setup writes 1 GPU slot and compile slots from the hardware threads ([[Configuration reference]]).
 - `recall.subagent_context: "binding"` gives a subagent only the records its brief names and its lane's newest
-  handoff and decisions. The default is `"recall"`. `recall.richer_binding` (on by default) tags that handoff
+  handoff and decisions. It is the default; a subagent whose Binding would be empty gets the `"recall"` answer
+  instead. Set `"recall"` (lane views and pointers) or `"off"` (nothing) to opt out. `recall.richer_binding` (on by default) tags that handoff
   with the handoffs it replaces; `false` drops the tag.
 - `orchestrate.kinds`: at most 6 builders, 4 reviewers and 2 research agents at once; each is told to hand off
   from 285,000 context tokens (`handoff`), and past 500,000 (`limit`) every tool but `handoff` is denied

@@ -637,6 +637,25 @@ pub fn gate(store: &MemoryStore, s: &ReviewSettings, command: &str, head_of: &dy
     Ok(Some(Gate { deny, message }))
 }
 
+/// Guided mode's merge check (ORCHESTRATE-0002), for when no review roles
+/// are set and [`gate`] is off: each merge in `command` whose head no review
+/// entry reads, as the PR and its head. A head that cannot be read is left
+/// out (the check fails open; it only warns).
+///
+/// # Errors
+///
+/// [`crate::Error::Db`].
+pub fn unreviewed(store: &MemoryStore, command: &str, head_of: &dyn Fn(&Merge) -> HeadResult) -> Result<Vec<(Pr, String)>> {
+    let mut out = Vec::new();
+    for m in merges(command) {
+        let Ok((pr, head)) = head_of(&m) else { continue };
+        if !reviews(store, &pr)?.iter().any(|r| r.reads(&pr, &head)) {
+            out.push((pr, head));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

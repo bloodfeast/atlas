@@ -23,7 +23,7 @@ pub const HELP_URI: &str = "atlas://help";
 /// The habits paragraph of the `initialize` instructions, sent in every
 /// session: what atlas is, the habits, and where the full guide is. Its
 /// token budget is a test (`xtask/src/skill.rs`).
-pub const GUIDE: &str = "atlas is project memory across sessions: decisions, journals, work queue. Habits: `recall` before asking what is decided; `journal` decisions, measures to your lane; `handoff` before your final answer whenever work is left for later; name planned work by its queue key; `Kind:`, `Lane:` lines in briefs. Load the `atlas` skill before your first journal or handoff; ops: atlas://help or `note op=help`. `lookup` finds identifiers, `symbol` code symbols.";
+pub const GUIDE: &str = "atlas is project memory: decisions, journals, queue. Habits: `recall` before asking what is decided; `journal` decisions, measures to your lane; `handoff` before your final answer whenever work is left for later; `Kind:`, `Lane:` lines in briefs. Load the `atlas` skill (agents: `atlas-agent`) before your first journal or handoff; ops: atlas://help or `note op=help`. `lookup` finds identifiers, `symbol` code symbols.";
 
 /// The style rule for what agents write into atlas and for their replies
 /// (#274): telegraphic, keys kept, modelled on the compact instructions

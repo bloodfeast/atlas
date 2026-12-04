@@ -424,6 +424,24 @@ fn hits_in(store: &MemoryStore, text: &str, lane: Option<&str>, mode: Mode, tag:
     Ok(out)
 }
 
+/// The `product` arms' hits: what the default `recall {query}` finds for
+/// `text` from `lane` ([`atlas::memory::rules::live_recall`], the function the
+/// recall tool calls: the product's terms, amends, `search_sure`, sure-first
+/// order, title-tagged successors and lane-first ranking), one harness-format
+/// line each, [`RECALL_HITS`] of them. Only the line's format is the harness's
+/// (its body is cut to 300 characters), not the answer's pointers.
+fn product_hits(store: &MemoryStore, text: &str, lane: Option<&str>) -> Result<String, String> {
+    let terms = atlas::memory::recall::terms(text);
+    let need = atlas::memory::settings::DEFAULT_MIN_TERMS.min(terms.len().max(1));
+    let (found, _) = atlas::memory::rules::live_recall(store, &terms, None, None, need, lane, RECALL_HITS).map_err(|e| e.to_string())?;
+    let mut out = String::from("recall hits:\n");
+    for x in found.iter().take(RECALL_HITS) {
+        let tags: String = x.tags.iter().map(|t| format!(" [{t}]")).collect();
+        out.push_str(&hit_line(&x.head, &tags));
+    }
+    Ok(out)
+}
+
 /// What arms A, B and E carry: the hits under the configured mode.
 fn recall_hits(store: &MemoryStore, text: &str, mode: Mode) -> Result<String, String> {
     hits_in(store, text, None, mode, Tag::Key)
@@ -445,6 +463,13 @@ fn material(store: &MemoryStore, arm: &str, lane: &str, q: &Question, history: &
         "hSLT" => hits_in(store, &q.text, Some(lane), Mode::Live, Tag::Title)?,
         // The shipped Binding beside the hSLT hits.
         "bind-hSLT" => format!("{}\n{}", binding()?, hits_in(store, &q.text, Some(lane), Mode::Live, Tag::Title)?),
+        // The product path: hits from the recall tool's own function, alone and
+        // beside the Binding (the default recall, journal:ATLAS-V03:0594).
+        "product" => product_hits(store, &q.text, Some(lane))?,
+        // The same with no lane passed (what a main session asks, or an agent the hooks do not know).
+        "product-nolane" => product_hits(store, &q.text, None)?,
+        "bind-product-nolane" => format!("{}\n{}", binding()?, product_hits(store, &q.text, None)?),
+        "bind-product" => format!("{}\n{}", binding()?, product_hits(store, &q.text, Some(lane))?),
         // The expected record alone (not a ceiling: the reader still has to cite it).
         "expected-only" => expected_only_hits(store, q)?,
         _ => match crate::lane_arms::b_drops(arm) {
@@ -458,7 +483,7 @@ fn material(store: &MemoryStore, arm: &str, lane: &str, q: &Question, history: &
             }
             None => {
                 return Err(format!(
-                    "--arm {arm}: a, c, h0, hL, hLT, hSLT, bind-hSLT, expected-only, b or b-PART[+PART] (parts {:?})",
+                    "--arm {arm}: a, c, h0, hL, hLT, hSLT, bind-hSLT, product, bind-product, product-nolane, bind-product-nolane, expected-only, b or b-PART[+PART] (parts {:?})",
                     crate::lane_arms::PARTS
                 ))
             }
@@ -542,12 +567,21 @@ fn ask(o: &Opts, store: &MemoryStore, arm: &str) -> Result<(), String> {
                 _ => material(store, arm, lane, q, &history, o.rules)?,
             };
             let _ = writeln!(sizes, "{}\t{}\t{picked}", q.id, m.len());
+            // `ATLAS_LC_DUMP=DIR`: write each question's material to DIR/TAG-ID.txt
+            // and ask no reader (for a reader that is not the local server).
+            if let Some(dir) = std::env::var_os("ATLAS_LC_DUMP").map(PathBuf::from) {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                std::fs::write(dir.join(format!("{tag}-{}.txt", q.id)), &m).map_err(|e| e.to_string())?;
+                continue;
+            }
             let prompt = ask_prompt(&m, &q.text);
             let t = Instant::now();
             let (content, prompt_tokens) = complete(&o.url, &prompt, ANSWER_TOKENS).map_err(|e| format!("{}: {e}", q.id))?;
             let _ = writeln!(rows, "{}\t{:.2}\t{prompt_tokens}\t{}", q.id, t.elapsed().as_secs_f64(), one_line(&content));
         }
-        std::fs::write(o.out.join(format!("lc-answers-{tag}-{lane}.tsv")), rows).map_err(|e| e.to_string())?;
+        if std::env::var_os("ATLAS_LC_DUMP").is_none() {
+            std::fs::write(o.out.join(format!("lc-answers-{tag}-{lane}.tsv")), rows).map_err(|e| e.to_string())?;
+        }
         std::fs::write(o.out.join(format!("lc-material-{tag}-{lane}.tsv")), sizes).map_err(|e| e.to_string())?;
         println!("{tag} {lane}: {} answers", qs.len());
     }

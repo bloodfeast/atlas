@@ -53,6 +53,7 @@
 1 sleep tests/hook_budget.rs -- deadline or budget timed on the real clock, or a fake that is slow by sleeping; to move to an injected clock (virtual time)
 1 timeout tests/hook_budget.rs -- a timed receive or wait used as a deadline on the real clock; to become a signal or an injected clock
 9 sleep tests/hooks.rs -- a sleep or poll used to order threads or processes, or a fake that is slow by sleeping; to become a signal, barrier or injected clock
+1 elapsed tests/hooks.rs -- the proof that the date_rows_ahead wait gives up on its wall-clock deadline: the elapsed time is checked against the bound and a ceiling; to move to an injected clock (virtual time)
 6 elapsed tests/ideas.rs -- a wall-time bound on work (perf claim); to become a count of work done
 2 sleep tests/ideas.rs -- a sleep or poll used to order threads or processes, or a fake that is slow by sleeping; to become a signal, barrier or injected clock
 1 elapsed tests/orchestrate.rs -- a time printed for the reader; asserts nothing (the admit cost is counted, #373)
@@ -77,3 +78,4 @@
 1 sleep tests/hook_latency.rs -- an ignored measure: a wait for the server it started to write its marker
 1 timeout tests/hook_latency.rs -- an ignored measure: a bounded wait for the server it started to answer
 3 elapsed tests/judge_outcome_fix.rs -- the lock-budget test times a real file lock against a wall-clock bound, and an ignored measure prints the writer's latency
+1 timeout tests/hot_swap.rs -- a bounded wait for an answer line from a real child process, so a lost line fails the test instead of hanging it; to become a signal

@@ -16,7 +16,7 @@
 //! size is the last assistant message's input, cache and output tokens.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -130,6 +130,23 @@ impl Hooks {
     pub fn answer_lost(&mut self, ev: &HookEvent) {
         // The refused launch's dogfood row was never written.
         self.judge_rows.retain(|r| r.0 != ev.tool_use_id);
+        // Its Binding lines never arrived (M1b of #479): not noted as sent,
+        // so the next resume offers them again, and its row is logged
+        // without them.
+        for b in self.take_bound_held(ev) {
+            if let Some(bound) = self.bound.get_mut(&b.agent) {
+                for (k, was) in b.before.into_iter().rev() {
+                    match was {
+                        Some(v) => bound.insert(k, v),
+                        None => bound.remove(&k),
+                    };
+                }
+            }
+            if let (Some(mut row), Some(l)) = (b.row, &self.log) {
+                row.keys.retain(|k| k.hash.is_none());
+                let _ = l.send(row);
+            }
+        }
         // A subagent's post-compaction card went out on the dropped answer
         // (#295, review S2 of #391): owed again to its next tool call. Its
         // checkpoint is written already and is not written twice.
@@ -412,6 +429,23 @@ impl HookAnswer {
     }
 }
 
+/// The input of an atlas `recall {query}` call with `lane` added, for a
+/// subagent whose lane is known: `None` when the call is not such a recall,
+/// names a key, or already carries a lane (an explicit lane is the agent's).
+fn recall_with_lane(tool: &str, input: &Value, lane: Option<&str>) -> Option<Value> {
+    let lane = lane.map(str::trim).filter(|l| !l.is_empty())?;
+    if !crate::compact::is_atlas_tool(tool) || !tool.ends_with("__recall") {
+        return None;
+    }
+    let given = |k: &str| input.get(k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty());
+    if !given("query") || given("key") || given("lane") {
+        return None;
+    }
+    let mut v = input.clone();
+    v.as_object_mut()?.insert("lane".into(), Value::from(lane.to_string()));
+    Some(v)
+}
+
 /// The line an admitted builder launch with no `Lane:` line gets in
 /// orchestrated mode (the lane declaration the orchestrate skill teaches).
 const NO_LANE: &str = "atlas lanes: this builder's prompt declares no lane, so the queue cannot keep its work apart from other work. Declare it: `Kind:`, `Lane:`, `Priority:` and `Uses:` lines in the launch prompt's first 40 lines, and a `brief` journal entry in that lane with the same lines before its first launch.";
@@ -452,6 +486,12 @@ pub fn refusal_json(e: &crate::Error, event: &str) -> String {
         });
         w.field("hookSpecificOutput", &crate::json::parse(&inner).unwrap_or(Value::Null));
     })
+}
+
+/// An agent id as log rows store it: without the "agent-" prefix a
+/// notification's task id may carry.
+fn bare_agent(id: &str) -> &str {
+    id.strip_prefix("agent-").unwrap_or(id)
 }
 
 /// The subagent's own transcript, derived from the parent's path and the
@@ -551,6 +591,11 @@ pub fn first_user_text(path: &Path) -> Option<String> {
     None
 }
 
+/// How long a subagent may be idle before its compaction and Binding state
+/// is dropped (F2 of #479). A resume within it keeps the streaming read of
+/// its transcript; one after it reads the transcript whole once.
+const AGENT_IDLE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// One subagent's compactions (#295): `SessionStart:compact` never fires in
 /// a subagent, so its card is given on its next tool call after one.
 #[derive(Debug, Clone, Default)]
@@ -581,21 +626,30 @@ fn boundaries_from(path: &Path, from: u64) -> (usize, u64) {
     if len == from || f.seek(SeekFrom::Start(from)).is_err() {
         return (0, from);
     }
-    let mut buf = Vec::new();
-    if f.take(len - from).read_to_end(&mut buf).is_err() {
-        return (0, from);
-    }
-    let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
     // A boundary record only, as the checkpoint reads one: not the word in a
     // tool call's input (a Grep for it), and sidechain records count in a
     // subagent's own transcript (review S1 of #391).
     let own = crate::checkpoint::own_sidechain(path);
-    let n = buf[..end]
-        .split(|b| *b == b'\n')
-        .filter(|l| l.windows(COMPACT_BOUNDARY.len()).any(|w| w == COMPACT_BOUNDARY))
-        .filter(|l| crate::checkpoint::is_boundary(&String::from_utf8_lossy(l.strip_suffix(b"\r").unwrap_or(l)), own))
-        .count();
-    (n, from + end as u64)
+    // One line at a time (S2b of #479): a first sight of a long transcript
+    // holds its longest line, not the whole file.
+    let mut r = std::io::BufReader::with_capacity(1 << 16, f.take(len - from));
+    let (mut n, mut end, mut line) = (0, from, Vec::new());
+    loop {
+        line.clear();
+        match r.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line.last() != Some(&b'\n') => break,
+            Ok(got) => end += got as u64,
+        }
+        let l = &line[..line.len() - 1];
+        let l = l.strip_suffix(b"\r").unwrap_or(l);
+        if l.windows(COMPACT_BOUNDARY.len()).any(|w| w == COMPACT_BOUNDARY)
+            && crate::checkpoint::is_boundary(&String::from_utf8_lossy(l), own)
+        {
+            n += 1;
+        }
+    }
+    (n, end)
 }
 
 /// One subagent's run, as the hooks saw it.
@@ -653,7 +707,8 @@ struct LaunchBrief {
     /// [`crate::orchestrate::LAUNCH_HOLD_TTL`].
     at: std::time::Instant,
     /// Its Binding block, compiled when it was let through
-    /// (`recall.subagent_context = "binding"` and a declared lane only).
+    /// (`recall.subagent_context = "binding"`, for a declared lane or the
+    /// keys the brief names; `None` when that block is empty).
     binding: Option<String>,
     /// The agent holding it: one whose start was given it before its meta
     /// file could say (checked at that agent's first tool call), or one
@@ -736,10 +791,124 @@ fn binding_keys(block: &str) -> Vec<Injected> {
         .split_inclusive('\n')
         .filter_map(|line| {
             let r = crate::compact::refs_in(line).into_iter().next()?;
-            let key = r.text.rsplit_once('@').map_or(r.text.as_str(), |(k, _)| k).to_string();
-            Some(Injected { key, fts: None, cos: None, bytes: line.len(), how: Sel::Whole, full: line.len(), frame: 0 })
+            let (key, hash) = r.text.rsplit_once('@').map_or((r.text.as_str(), None), |(k, h)| (k, Some(h.to_string())));
+            Some(Injected {
+                key: key.to_string(),
+                fts: None,
+                cos: None,
+                bytes: line.len(),
+                how: Sel::Whole,
+                full: line.len(),
+                frame: 0,
+                hash,
+            })
         })
         .collect()
+}
+
+/// The record a Binding line names, `(key, hash)` from its first
+/// `key@hash` ref (`hash` empty when the ref has none); `None` for a line
+/// with no ref (framing).
+fn binding_ref(line: &str) -> Option<(String, String)> {
+    let r = crate::compact::refs_in(line).into_iter().next()?;
+    let (k, h) = r.text.rsplit_once('@').unwrap_or((r.text.as_str(), ""));
+    Some((k.to_string(), h.to_string()))
+}
+
+/// One flag per line of a Binding block `lines`: for a record line
+/// (`record`), its `keep`; for the framing, whether it goes with them
+/// (N1 of #479). A section header (a `Scenario:` line over the `named:`
+/// lines under it, any other inner line with no ref over the record lines
+/// to the next one) goes while a record under it is kept; the first line
+/// and a `+N more` line go while any record is. All false when no record
+/// is kept.
+fn binding_framed(lines: &[&str], record: &[bool], keep: &[bool]) -> Vec<bool> {
+    let any = record.iter().zip(keep).any(|(r, k)| *r && *k);
+    (0..lines.len())
+        .map(|i| {
+            if record[i] {
+                return keep[i];
+            }
+            if i == 0 || lines[i].starts_with('+') {
+                return any;
+            }
+            let scenario = lines[i].starts_with("Scenario:") || lines[i].starts_with("Spike:");
+            (i + 1..lines.len()).take_while(|&j| record[j] && (!scenario || lines[j].starts_with("named:"))).any(|j| keep[j])
+        })
+        .collect()
+}
+
+/// `text`, a Binding block, cut to `max` characters by whole record lines
+/// from its end (M1 of #479): a header goes with the last of its lines
+/// ([`binding_framed`]), and the lines cut are counted on a `+N more`
+/// line ahead of the block's own, which it replaces. A text with no
+/// record line is [`cap_lines`].
+fn cap_binding(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let record: Vec<bool> = lines.iter().map(|l| binding_ref(l).is_some()).collect();
+    let total = record.iter().filter(|r| **r).count();
+    if total == 0 {
+        return cap_lines(text, max);
+    }
+    let own_more = (1..lines.len()).rev().find(|&i| !record[i] && lines[i].starts_with('+'));
+    let more = |n: usize| match own_more {
+        Some(i) => format!("+{n} more over the size cap: sent at the next resume; {}\n", lines[i].trim_end()),
+        None => format!("+{n} more over the size cap: sent at the next resume\n"),
+    };
+    // Room for the count line at its longest; the lines before the first
+    // that does not fit are kept.
+    let room = max.saturating_sub(more(total).chars().count());
+    let mut used = 0;
+    let mut keep = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        if Some(i) == own_more {
+            continue;
+        }
+        used += l.chars().count();
+        if used > room {
+            break;
+        }
+        keep[i] = true;
+    }
+    let framed = binding_framed(&lines, &record, &keep);
+    let kept = record.iter().zip(&framed).filter(|(r, f)| **r && **f).count();
+    if kept == 0 {
+        let rest = match (total - 1, own_more) {
+            (0, Some(i)) => format!("{}\n", lines[i].trim_end()),
+            (0, None) => String::new(),
+            (n, _) => more(n),
+        };
+        return cap_one_line(&lines, &record, room, &rest, max);
+    }
+    let mut out: String = lines.iter().enumerate().filter(|(i, _)| framed[*i] && Some(*i) != own_more).map(|(_, l)| *l).collect();
+    out.push_str(&more(total - kept));
+    cap_lines(&out, max)
+}
+
+/// [`cap_binding`] when its first record line with its header does not fit
+/// in `room`: a line that fits alone goes whole (F3 of #479). One that does
+/// not (N2 of #479) goes alone, cut to the room with its `key@hash`
+/// ref first, so it is not owed at every resume for ever; the agent
+/// recalls the key for the rest. The block's first line goes ahead of it
+/// when both fit; `more` counts the lines after it.
+fn cap_one_line(lines: &[&str], record: &[bool], room: usize, more: &str, max: usize) -> String {
+    let Some(first) = record.iter().position(|r| *r) else { return cap_lines(&lines.concat(), max) };
+    // A record that fits the room alone goes whole (F3 of #479), with its
+    // header when both fit; the header goes when it does not.
+    let whole = lines[first].trim_end();
+    let need = whole.chars().count() + 1;
+    if need <= room {
+        let head = if first > 0 && lines[0].chars().count() + need <= room { lines[0] } else { "" };
+        return format!("{head}{whole}\n{more}");
+    }
+    let head = if first > 0 && lines[0].chars().count() < room / 2 { lines[0] } else { "" };
+    const CUT: &str = " [cut; recall the key]\n";
+    let fit = room.saturating_sub(head.chars().count() + CUT.chars().count());
+    let line: String = lines[first].trim_end().chars().take(fit).collect();
+    format!("{head}{line}{CUT}{more}")
 }
 
 /// Whether a launch is held to the brief rule and the enforced judge: a
@@ -1008,6 +1177,9 @@ pub struct Injected {
     /// Its `hook_inject` row charges `bytes + frame`, so the rows hold
     /// every byte sent and a later process charges what this one did.
     pub frame: usize,
+    /// The 12-hex hash it was sent at: a Binding line's `key@hash`
+    /// (RESUME-DELTA); `None` for the rest.
+    pub hash: Option<String>,
 }
 
 /// What context selection did to one injected record.
@@ -1052,6 +1224,17 @@ struct LogRow {
     gate: Option<crate::hook_gate::GateRow>,
 }
 
+/// The Binding lines one answer noted as sent to subagent `agent`, while
+/// the answer is not out yet (M1b of #479): what `bound` held for each
+/// key before, and the answer's token-log row. A lost answer puts `bound`
+/// back and logs the row without them; a won one logs the row whole.
+struct BoundHeld {
+    agent: String,
+    tool_use_id: String,
+    before: Vec<(String, Option<(String, String)>)>,
+    row: Option<LogRow>,
+}
+
 /// The semantic side of the recall gate: the model, the record vectors,
 /// and the background embedding of records that have none yet.
 struct Sem {
@@ -1073,6 +1256,15 @@ pub struct Hooks {
     /// SubagentStart ([`Hooks::take_brief`]).
     briefs: HashMap<String, VecDeque<LaunchBrief>>,
     injected: HashMap<String, HashSet<String>>,
+    /// Per subagent: when each Binding record was last delivered to it by
+    /// this process (UTC) and at which hash, beside its `hook_inject` rows
+    /// (RESUME-DELTA).
+    bound: HashMap<String, HashMap<String, (String, String)>>,
+    /// With answers deferred ([`Hooks::defer_judge_rows`]): the Binding
+    /// lines of answers not yet out, noted in `bound`, and their token-log
+    /// rows, held until [`Hooks::answer_won`] or [`Hooks::answer_lost`]
+    /// (M1b of #479).
+    bound_held: Vec<BoundHeld>,
     /// Bytes of recall injected per session or subagent (the session budget).
     spent: HashMap<String, usize>,
     /// Subagents whose start was answered from another launch and undone:
@@ -1086,6 +1278,13 @@ pub struct Hooks {
     /// retried at the next stop (a missing row at most [`OUTCOME_RETRIES`] times, a skip at most [`crate::judge_outcome::SKIP_RETRIES`] times). In
     /// memory only: a server restart loses them, and that row stays owed.
     outcome_skipped: Vec<(String, crate::judge_outcome::Facts, u8)>,
+    /// Agents (bare ids) whose finish this run was scored, and when: a repeat
+    /// finish of the same run (its SubagentStop, then its notification) is a
+    /// no-op. Cleared when the agent runs again; pruned past [`AGENT_IDLE`].
+    outcome_scored: HashMap<String, std::time::Instant>,
+    /// The report each agent (bare id) handed back through a tool, accepted,
+    /// and when: read for an early stop at its finish, dropped once scored.
+    handback_report: HashMap<String, (String, std::time::Instant)>,
     /// Running agents the restart point found no launch entry for: not
     /// scanned for again (#306 S1).
     launch_unknown: HashSet<String>,
@@ -1119,6 +1318,11 @@ pub struct Hooks {
     edited: Vec<String>,
     /// Per subagent: its compactions and the cards given for them (#295).
     agent_compact: HashMap<String, AgentCompact>,
+    /// Per subagent: when it last had an event (F2 of #479), for
+    /// [`Hooks::prune_agents`].
+    agent_active: HashMap<String, std::time::Instant>,
+    /// How long a subagent may be idle before its state is dropped.
+    agent_idle: std::time::Duration,
     /// Transcripts to index into the opt-in transcript source by [Hooks::after].
     transcripts: Vec<PathBuf>,
     /// The thread that re-indexes edited notes (R7), started with the index
@@ -1147,6 +1351,8 @@ pub struct Hooks {
     misses: crate::compact::MissTracker,
     /// Sessions already told about hook drift (at their first prompt).
     drift_told: HashSet<String>,
+    /// What guided mode has said per session (ORCHESTRATE-0002).
+    guided: guided::Guided,
     /// A command hook's state (one process per event): `drift_told` would
     /// be empty on every prompt, so the drift is told at SessionStart.
     command_hook: bool,
@@ -1245,9 +1451,9 @@ fn write_judge_row(log: &Path, row: &str) {
 /// ([`Hooks::set_binding`]).
 pub type BindingFn = Box<dyn Fn(&MemoryStore, &str, &str) -> Result<String> + Send>;
 
-/// The most characters a subagent's start answer takes with
-/// `recall.subagent_context = "binding"` (Claude Code cuts an answer past
-/// 10,000 to a preview).
+/// The most characters a subagent's start answer takes when it is a
+/// Binding answer (a Recall answer, the fallback included, keeps its own
+/// budgets; Claude Code cuts an answer past 10,000 to a preview).
 pub const SUBAGENT_CONTEXT_CHARS: usize = 9_000;
 
 /// How many tool calls of a subagent whose meta file is not written yet
@@ -1293,12 +1499,16 @@ impl Hooks {
             store,
             briefs: HashMap::new(),
             injected: HashMap::new(),
+            bound: HashMap::new(),
+            bound_held: Vec::new(),
             spent: HashMap::new(),
             undone: HashSet::new(),
             unsettled: HashMap::new(),
             binding: None,
             agent_lane: HashMap::new(),
             outcome_skipped: Vec::new(),
+            outcome_scored: HashMap::new(),
+            handback_report: HashMap::new(),
             launch_unknown: HashSet::new(),
             launch_scans: 0,
             report_sent_back: HashSet::new(),
@@ -1317,6 +1527,8 @@ impl Hooks {
             brief_vectors: Arc::default(),
             edited: Vec::new(),
             agent_compact: HashMap::new(),
+            agent_active: HashMap::new(),
+            agent_idle: AGENT_IDLE,
             transcripts: Vec::new(),
             reindexer: None,
             defer_judge_rows: false,
@@ -1331,6 +1543,7 @@ impl Hooks {
             cwd: std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             misses: crate::compact::MissTracker::default(),
             drift_told: HashSet::new(),
+            guided: guided::Guided::default(),
             command_hook: false,
             claude_code: true,
             last: Vec::new(),
@@ -1575,16 +1788,67 @@ impl Hooks {
         self.pr_list = f;
     }
 
+    /// Notes `active` (the agent of an event; empty for the main session)
+    /// as active now, and drops the compaction and Binding state of every
+    /// other agent idle past [`AGENT_IDLE`] (F2 of #479), so it does not
+    /// live for the process. Runs on every event, with no gate: a map walk.
+    /// State that still owes something is kept: a card (`due`, `seen` past
+    /// `given`, or a `lost` one) or an answer held in `bound_held`.
+    fn prune_agents(&mut self, active: &str) {
+        let now = std::time::Instant::now();
+        if !active.is_empty() {
+            self.agent_active.insert(active.to_string(), now);
+        }
+        let idle = self.agent_idle;
+        let stale: Vec<String> = self
+            .agent_active
+            .iter()
+            .filter(|(a, t)| a.as_str() != active && now.saturating_duration_since(**t) > idle)
+            .filter(|(a, _)| {
+                let card = self.agent_compact.get(*a).is_some_and(|c| c.due || c.lost.is_some() || c.seen > c.given);
+                !card && !self.bound_held.iter().any(|b| &b.agent == *a)
+            })
+            .map(|(a, _)| a.clone())
+            .collect();
+        for a in stale {
+            self.agent_active.remove(&a);
+            self.agent_compact.remove(&a);
+            self.bound.remove(&a);
+        }
+        // The outcome writer's per-agent state ages out on its own clock: a
+        // finish may arrive by notification for an agent this process never
+        // saw an event of.
+        self.outcome_scored.retain(|_, t| now.saturating_duration_since(*t) <= idle);
+        self.handback_report.retain(|_, (_, t)| now.saturating_duration_since(*t) <= idle);
+    }
+
+    /// Sets how long a subagent may be idle before its compaction and
+    /// Binding state is dropped (a test's override of [`AGENT_IDLE`]).
+    #[doc(hidden)]
+    pub fn set_agent_idle(&mut self, d: std::time::Duration) {
+        self.agent_idle = d;
+    }
+
+    /// How many subagents hold compaction or Binding state (tests).
+    #[doc(hidden)]
+    pub fn agent_state_count(&self) -> usize {
+        let mut ids: std::collections::HashSet<&String> = self.agent_compact.keys().collect();
+        ids.extend(self.bound.keys());
+        ids.len()
+    }
+
     /// Sets the Binding compiler the `"binding"` subagent context uses.
     pub fn set_binding(&mut self, f: Option<BindingFn>) {
         self.binding = f;
     }
 
-    /// The warning for a setup with `recall.subagent_context = "binding"`
-    /// and no Binding compiler set (subagents then get nothing).
+    /// The warning for a setup that sets `recall.subagent_context =
+    /// "binding"` and has no Binding compiler (subagents then get the
+    /// Recall answer). The default with no compiler is not warned.
     pub fn binding_warning(&self) -> Option<&'static str> {
-        (self.settings.recall.subagent_context == SubagentContext::Binding && self.binding.is_none())
-            .then_some("atlas hooks: recall.subagent_context is \"binding\" but no Binding compiler is set, so subagents get no lane context (as with \"off\")")
+        let r = &self.settings.recall;
+        (r.subagent_context_set && r.subagent_context == SubagentContext::Binding && self.binding.is_none())
+            .then_some("atlas hooks: recall.subagent_context is \"binding\" but no Binding compiler is set, so subagents get the Recall context (as with \"recall\")")
     }
 
     /// Moves every launch let through so far `by` into the past (tests: a
@@ -1905,6 +2169,11 @@ impl Hooks {
         self.budget = crate::hook_budget::Budget::from_env(arrived, crate::hook_budget::for_event(self.settings.hook_budget, &ev.event));
         // Every store wait on this thread ends at the deadline.
         let active = crate::hook_budget::Active::set(&self.budget);
+        self.prune_agents(&ev.agent_id);
+        // An agent that runs again (a resume) is scored again at its next finish.
+        if matches!(ev.event.as_str(), "PreToolUse" | "SubagentStart") && !ev.agent_id.is_empty() {
+            self.outcome_scored.remove(bare_agent(&ev.agent_id));
+        }
         let mut a = self.handle_timed(ev);
         drop(active);
         self.budget.finish();
@@ -2177,9 +2446,9 @@ impl Hooks {
                 match brief {
                     Some(LaunchBrief { brief: b, binding, model, description, agent_type, .. }) => {
                         self.note_lane(&ev.agent_id, &b);
-                        let (t, k) = self.subagent_context(&ev.agent_id, &b, &agent_type, binding)?;
-                        a.context = self.with_sub_line(t, sub_line, SUBAGENT_CONTEXT_CHARS);
-                        keys = k;
+                        let (t, k, bound) = self.subagent_context(&ev.agent_id, &b, &agent_type, binding)?;
+                        a.context = self.with_sub_line(t, sub_line, SUBAGENT_CONTEXT_CHARS, bound);
+                        keys = self.sent_binding(ev, &a.context, k, bound);
                         // After its context, so the agent is not handed its own brief.
                         let l = LaunchEntry {
                             agent: &ev.agent_id,
@@ -2199,7 +2468,10 @@ impl Hooks {
                             Err(e) => eprintln!("atlas hook: launch brief of agent {}: {e}", ev.agent_id),
                         }
                     }
-                    None => a.context = self.with_sub_line(String::new(), sub_line, SUBAGENT_CONTEXT_CHARS),
+                    None => {
+                        let capped = self.settings.recall.subagent_context == SubagentContext::Binding;
+                        a.context = self.with_sub_line(String::new(), sub_line, SUBAGENT_CONTEXT_CHARS, capped);
+                    }
                 }
                 if unsettled {
                     let u = Unsettled { session: ev.session_id.clone(), given, told: !a.context.is_empty(), told_sub, confirmed: None, tries: 0 };
@@ -2306,6 +2578,7 @@ impl Hooks {
                     self.budget.mark("ledger");
                     if a.deny.is_none() {
                         crate::worktree_ledger::hook(&self.store, &self.settings, ev, brief);
+                        self.guided_launch(ev, brief, &mut a);
                     }
                 }
                 if a.deny.is_none() && ev.tool_name == "SendMessage" {
@@ -2319,11 +2592,16 @@ impl Hooks {
                 }
                 if a.deny.is_none() && matches!(ev.tool_name.as_str(), "Bash" | "PowerShell") {
                     self.review_gate(ev, &mut a);
+                    self.guided_merge(ev, &mut a);
                 }
                 // A report handed back through a tool is the tool's input.
                 if a.deny.is_none() && sub && is_handback_tool(&ev.tool_name) {
                     let report = ev.tool_input.get("message").and_then(Value::as_str).unwrap_or("");
                     a.deny = self.report_backstop(&ev.agent_id, report, false);
+                    // The report as accepted: its finish reads an early stop from it.
+                    if a.deny.is_none() {
+                        self.handback_report.insert(bare_agent(&ev.agent_id).to_string(), (report.to_string(), std::time::Instant::now()));
+                    }
                 }
                 if sub && is_journal_tool(&ev.tool_name) {
                     // The lane the agent itself writes under, when the hook
@@ -2385,6 +2663,13 @@ impl Hooks {
                         Ok(u) => a.updated_input = u,
                         Err(e) => self.router.miss(ev, &e),
                     }
+                    // A subagent's `recall {query}` asks from its lane: the live
+                    // answer ranks that lane's records first (an explicit `lane`
+                    // is kept, the main session has none).
+                    if sub && a.updated_input.is_none() && self.settings.recall.query_rules() == crate::memory::rules::Mode::Live {
+                        let lane = self.agent_lane.get(&ev.agent_id).and_then(|r| r.lane.as_deref());
+                        a.updated_input = recall_with_lane(&ev.tool_name, &ev.tool_input, lane);
+                    }
                 }
             }
             // The turn is over: the one moment a question interrupts nothing.
@@ -2416,8 +2701,21 @@ impl Hooks {
                 let waiting = ev.background_tasks.as_array().is_some_and(|t| !t.is_empty());
                 if a.block.is_none() && !waiting {
                     self.file_finish(&ev.agent_id);
-                    self.score_outcome(ev);
-                    self.agent_compact.remove(&ev.agent_id);
+                    self.score_outcome_for(&ev.agent_id, &ev.transcript_path, &[&ev.last_message]);
+                    self.guided_handback(ev);
+                    // Its compaction state stays (S2b of #479): a resume reads
+                    // its transcript on from where this read stopped, not
+                    // whole again on the hook's budget. A card a lost answer
+                    // dropped is not owed past the finish.
+                    if let Some(c) = self.agent_compact.get_mut(&ev.agent_id) {
+                        c.lost = None;
+                    }
+                    // Its Binding note stays too (F1 of #479): a resume
+                    // reads what it was sent from its logged rows, whose
+                    // time is when the log thread wrote them and can be
+                    // after a compaction's checkpoint; this process's note
+                    // is the delivery's time and wins over them. It goes
+                    // with the idle window ([`Hooks::prune_agents`]).
                 }
             }
             "PostToolUse" if ev.tool_name == "AskUserQuestion" => {
@@ -2717,6 +3015,9 @@ impl Hooks {
             }
             a.context.push_str(&line);
         }
+        if a.deny.is_none() {
+            self.guided_owed(ev, &mut a);
+        }
         self.last = keys.clone();
         if matches!(ev.event.as_str(), "UserPromptSubmit" | "SubagentStart") || !a.context.is_empty() || !a.instructions.is_empty() || a.deny.is_some() || a.updated_input.is_some() || a.updated_output.is_some() || (ev.event == "Stop" && a.block.is_some()) {
             let returned = a.to_json(&ev.event).len();
@@ -2728,7 +3029,7 @@ impl Hooks {
                 } else {
                     subagent_transcript(&ev.transcript_path, &ev.agent_id).to_string_lossy().into_owned()
                 };
-                let _ = l.send(LogRow {
+                let row = LogRow {
                     tool: format!("hook:{}", ev.event),
                     returned,
                     keys,
@@ -2738,7 +3039,14 @@ impl Hooks {
                     transcript,
                     miss: None,
                     gate: None,
-                });
+                };
+                // Its Binding rows wait for the answer to go out (M1b of #479).
+                match self.bound_held.iter_mut().find(|b| b.row.is_none() && b.agent == ev.agent_id && b.tool_use_id == ev.tool_use_id) {
+                    Some(b) => b.row = Some(row),
+                    None => {
+                        let _ = l.send(row);
+                    }
+                }
             }
         }
         Ok(a)
@@ -2817,7 +3125,16 @@ impl Hooks {
                 continue;
             }
             if let Some(line) = recall::lane_head(&self.store, &l.lane)? {
-                keys.push(Injected { key: format!("lane-head:{}", l.lane), fts: None, cos: None, bytes: line.len(), how: Sel::Whole, full: line.len(), frame: 0 });
+                keys.push(Injected {
+                    key: format!("lane-head:{}", l.lane),
+                    fts: None,
+                    cos: None,
+                    bytes: line.len(),
+                    how: Sel::Whole,
+                    full: line.len(),
+                    frame: 0,
+                    hash: None,
+                });
                 out.push_str(&line);
             }
         }
@@ -2911,7 +3228,16 @@ impl Hooks {
                 }
                 if let Some(head) = recall::lane_head(&self.store, &lane)? {
                     out.push_str(&head);
-                    keys.push(Injected { key: format!("lane-head:{lane}"), fts: None, cos: None, bytes: head.len(), how: Sel::Trimmed, full: head.len(), frame: 0 });
+                    keys.push(Injected {
+                        key: format!("lane-head:{lane}"),
+                        fts: None,
+                        cos: None,
+                        bytes: head.len(),
+                        how: Sel::Trimmed,
+                        full: head.len(),
+                        frame: 0,
+                        hash: None,
+                    });
                 }
                 continue;
             }
@@ -2938,7 +3264,7 @@ impl Hooks {
             }
             let bytes = v.text.len();
             let (how, full) = if v.trimmed > 0 { (Sel::Trimmed, bytes + v.trimmed_full - v.trimmed_sent) } else { (Sel::Whole, bytes) };
-            keys.push(Injected { key: format!("lane:{}", lane), fts: None, cos: None, bytes, how, full, frame: 0 });
+            keys.push(Injected { key: format!("lane:{}", lane), fts: None, cos: None, bytes, how, full, frame: 0, hash: None });
         }
         // A repository the text names gets its line from the project graph
         // (its path, what it is, what it talks to and depends on, what uses
@@ -2958,7 +3284,16 @@ impl Hooks {
                     let before = out.len();
                     out.push_str(&format!("atlas project {}: {line}\n", g.name));
                     let bytes = out.len() - before;
-                    keys.push(Injected { key: format!("repo:{}", r.name), fts: None, cos: None, bytes, how: Sel::Whole, full: bytes, frame: 0 });
+                    keys.push(Injected {
+                        key: format!("repo:{}", r.name),
+                        fts: None,
+                        cos: None,
+                        bytes,
+                        how: Sel::Whole,
+                        full: bytes,
+                        frame: 0,
+                        hash: None,
+                    });
                 }
             }
         }
@@ -3093,7 +3428,16 @@ impl Hooks {
                 continue;
             }
             lines.push_str(&one);
-            chosen.push(Injected { key: cand.head.key, fts: Some(cand.fts), cos: cand.cos, bytes: one.len(), how, full: whole.len(), frame: 0 });
+            chosen.push(Injected {
+                key: cand.head.key,
+                fts: Some(cand.fts),
+                cos: cand.cos,
+                bytes: one.len(),
+                how,
+                full: whole.len(),
+                frame: 0,
+                hash: None,
+            });
         }
         if !chosen.is_empty() {
             let more_line = if more > 0 { format!("+{more} more: recall {{query}}\n") } else { String::new() };
@@ -3182,19 +3526,19 @@ impl Hooks {
     }
 
     /// A subagent's context answer: `body`, then the sub-lane line when
-    /// there is one, with no blank line between. With
-    /// `recall.subagent_context = "binding"` the whole is at most `max`
-    /// characters, the sub-lane line kept and the body cut between lines.
-    fn with_sub_line(&self, body: String, sub_line: Option<String>, max: usize) -> String {
-        let capped = self.settings.recall.subagent_context == SubagentContext::Binding;
+    /// there is one, with no blank line between. When `capped` (a Binding
+    /// answer, [`Hooks::subagent_context`]) the whole is at most `max`
+    /// characters, the sub-lane line kept and the body cut between lines; a
+    /// Recall answer keeps its own budgets.
+    fn with_sub_line(&self, body: String, sub_line: Option<String>, max: usize, capped: bool) -> String {
         // Measured as it goes out: the scrub can lengthen text (a control
         // character becomes `\u{1b}`), so the cap is on the scrubbed text.
         let body = crate::hidden::scrub(&body).into_owned();
         let sub_line = sub_line.map(|l| crate::hidden::scrub(&l).into_owned());
         let Some(line) = sub_line else {
-            return if capped { cap_lines(&body, max) } else { body };
+            return if capped { cap_binding(&body, max) } else { body };
         };
-        let mut out = if capped { cap_lines(&body, max.saturating_sub(line.chars().count() + 1)) } else { body };
+        let mut out = if capped { cap_binding(&body, max.saturating_sub(line.chars().count() + 1)) } else { body };
         out.truncate(out.trim_end_matches('\n').len());
         if !out.is_empty() {
             out.push('\n');
@@ -3323,6 +3667,7 @@ impl Hooks {
                 run.lane = None;
             }
             self.injected.insert(agent.to_string(), HashSet::new());
+            self.bound.remove(agent);
             self.spent.remove(agent);
             // Its logged rows are the other launch's: not read back.
             self.undone.insert(agent.to_string());
@@ -3330,7 +3675,7 @@ impl Hooks {
         let launch = own.as_deref().and_then(|t| self.take_brief(&u.session, Some(t), std::time::Instant::now()));
         let sub_line = self.sub_lane_line(agent, own.as_deref());
         let text = launch.as_ref().map(|l| l.brief.clone()).or_else(|| first_user_text(&subagent_transcript(&ev.transcript_path, agent)));
-        let (mut body, mut keys) = (String::new(), Vec::new());
+        let (mut body, mut keys, mut bound) = (String::new(), Vec::new(), false);
         // The agent's lane, launch key and resources are settled (or a
         // wrong guess undone) here, not at its start: the restart point
         // follows (#221), its session listed again in case the start found
@@ -3343,7 +3688,7 @@ impl Hooks {
             self.note_lane(agent, &b);
             self.correct_launch_entry(ev, &u, launch.as_ref(), own.as_deref(), &b);
             let agent_type = launch.as_ref().map_or_else(|| ev.agent_type.clone(), |l| l.agent_type.clone());
-            (body, keys) = self.subagent_context(agent, &b, &agent_type, launch.and_then(|l| l.binding))?;
+            (body, keys, bound) = self.subagent_context(agent, &b, &agent_type, launch.and_then(|l| l.binding))?;
         }
         let mut out = String::new();
         if u.given.is_some() && u.told {
@@ -3351,13 +3696,14 @@ impl Hooks {
             out = format!("atlas: correction: the context given at this agent's start was for another launch, not this one; disregard it{sub}.");
         }
         let taken = used + usize::from(used > 0) + out.chars().count() + usize::from(!out.is_empty());
-        let rest = self.with_sub_line(body, sub_line, SUBAGENT_CONTEXT_CHARS.saturating_sub(taken));
+        let rest = self.with_sub_line(body, sub_line, SUBAGENT_CONTEXT_CHARS.saturating_sub(taken), bound);
         if !rest.is_empty() {
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(&rest);
         }
+        let keys = self.sent_binding(ev, &out, keys, bound);
         Ok((out, keys))
     }
 
@@ -3436,8 +3782,10 @@ impl Hooks {
     }
 
     /// What a subagent with brief `brief` is given from the store
-    /// (`recall.subagent_context`): today's recall, its launch's Binding
-    /// block (`stashed`, else compiled now), or nothing. In the recall mode a
+    /// (`recall.subagent_context`): its launch's Binding block (`stashed`,
+    /// else compiled now; the Recall answer when that would be empty), the
+    /// Recall answer, or nothing; with whether it is a Binding answer (for
+    /// the cap and the sent note). In the Recall answer a
     /// reviewer or research start (its kind as the cap classifier reads it:
     /// the brief's `Kind:` line, else its launch's `agent_type` in
     /// `orchestrate.types` or the built-in map, so `Explore` and `Plan` are
@@ -3452,19 +3800,106 @@ impl Hooks {
         brief: &str,
         agent_type: &str,
         stashed: Option<String>,
-    ) -> Result<(String, Vec<Injected>)> {
+    ) -> Result<(String, Vec<Injected>, bool)> {
+        let recall = |h: &mut Hooks| -> Result<(String, Vec<Injected>, bool)> {
+            match crate::orchestrate::classify(&h.settings.orchestrate, brief, agent_type, "") {
+                crate::orchestrate::Kind::Reviewer | crate::orchestrate::Kind::Research => Ok((String::new(), Vec::new(), false)),
+                _ => h.recall(agent_id, brief).map(|(t, k)| (t, k, false)),
+            }
+        };
         match self.settings.recall.subagent_context {
-            SubagentContext::Recall => match crate::orchestrate::classify(&self.settings.orchestrate, brief, agent_type, "") {
-                crate::orchestrate::Kind::Reviewer | crate::orchestrate::Kind::Research => Ok((String::new(), Vec::new())),
-                _ => self.recall(agent_id, brief),
-            },
-            SubagentContext::Off => Ok((String::new(), Vec::new())),
+            SubagentContext::Recall => recall(self),
+            SubagentContext::Off => Ok((String::new(), Vec::new(), false)),
             SubagentContext::Binding => {
-                let block = stashed.or_else(|| self.binding_for(brief)).unwrap_or_default();
+                // Decided on the full block, never on the delta: a resume
+                // whose lane has not moved is sent nothing (#479), not the
+                // Recall answer (journal:ATLAS-RELEASE:0798).
+                let Some(block) = stashed.filter(|b| !b.is_empty()).or_else(|| self.binding_for(brief)) else {
+                    return recall(self);
+                };
+                let block = self.binding_delta(agent_id, block);
                 let keys = binding_keys(&block);
-                Ok((block, keys))
+                Ok((block, keys, true))
             }
         }
+    }
+
+    /// `block` cut to the lines agent `agent_id` has not been sent
+    /// (RESUME-DELTA): a record line whose `key@hash` the agent was sent,
+    /// with no compaction of the agent since, is dropped; a new version
+    /// has a new hash, whenever it was written (S1 of #479). The block's
+    /// framing goes with the records under it ([`binding_framed`]), and
+    /// nothing is sent when no record line is kept. A block with no record
+    /// line goes whole, and so does any block when the agent's checkpoints
+    /// cannot be read. Nothing is noted as sent here: only what the answer
+    /// delivers is ([`Hooks::sent_binding`], M1 of #479).
+    fn binding_delta(&self, agent_id: &str, block: String) -> String {
+        let lines: Vec<&str> = block.split_inclusive('\n').collect();
+        let refs: Vec<Option<(String, String)>> = lines.iter().map(|l| binding_ref(l)).collect();
+        if refs.iter().all(Option::is_none) {
+            return block;
+        }
+        let Ok(compacted) = crate::checkpoint::newest_on(&self.store, &format!("agent:{agent_id}")) else { return block };
+        let compacted = compacted.map(|h| h.time);
+        // Its logged rows are another launch's when its start was undone.
+        let mut sent = if self.undone.contains(agent_id) {
+            HashMap::new()
+        } else {
+            crate::hook_hits::injected_hashes(&self.settings.index_db, agent_id)
+        };
+        // This process's own note wins: it is the delivery's time, and its
+        // row's time is when the log thread wrote it, which can come after
+        // a compaction's checkpoint.
+        for (k, v) in self.bound.get(agent_id).into_iter().flatten() {
+            sent.insert(k.clone(), v.clone());
+        }
+        let keep: Vec<bool> = refs
+            .iter()
+            .map(|r| {
+                r.as_ref().is_none_or(|(k, h)| match sent.get(k) {
+                    Some((t, sent_hash)) => sent_hash != h || compacted.as_deref().is_some_and(|c| c >= t.as_str()),
+                    None => true,
+                })
+            })
+            .collect();
+        let record: Vec<bool> = refs.iter().map(Option::is_some).collect();
+        let framed = binding_framed(&lines, &record, &keep);
+        lines.iter().zip(framed).filter(|(_, f)| *f).map(|(l, _)| *l).collect()
+    }
+
+    /// The records an answer `delivered` to agent `agent_id` (its text as
+    /// sent, after the cap): for a Binding answer (`bound`), its Binding
+    /// lines, noted as sent now at their hashes, for the token log and the
+    /// next resume (M1 of #479: a line the cap cut is neither). `keys` as
+    /// they are otherwise (a Recall answer, the fallback included). A
+    /// server that answers later ([`Hooks::defer_judge_rows`]) holds the
+    /// note until the answer is out (M1b of #479): a lost answer undoes it
+    /// ([`Hooks::answer_lost`]).
+    fn sent_binding(&mut self, ev: &HookEvent, delivered: &str, keys: Vec<Injected>, bound: bool) -> Vec<Injected> {
+        if !bound {
+            return keys;
+        }
+        let keys = binding_keys(delivered);
+        let now = crate::store::utc(std::time::SystemTime::now());
+        let bound = self.bound.entry(ev.agent_id.clone()).or_default();
+        let mut before = Vec::new();
+        for k in &keys {
+            if let Some(h) = &k.hash {
+                before.push((k.key.clone(), bound.insert(k.key.clone(), (now.clone(), h.clone()))));
+            }
+        }
+        if self.defer_judge_rows && !before.is_empty() {
+            self.bound_held.push(BoundHeld { agent: ev.agent_id.clone(), tool_use_id: ev.tool_use_id.clone(), before, row: None });
+        }
+        keys
+    }
+
+    /// The Binding notes held for `ev`'s answer ([`BoundHeld`]), taken.
+    fn take_bound_held(&mut self, ev: &HookEvent) -> Vec<BoundHeld> {
+        let (mine, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.bound_held).into_iter().partition(|b| b.agent == ev.agent_id && b.tool_use_id == ev.tool_use_id);
+        self.bound_held = rest;
+        mine
     }
 
     /// The Binding block of `brief`, with `recall.subagent_context =
@@ -3546,6 +3981,11 @@ impl Hooks {
         // lock so two sessions starting agents at once never share one.
         let window = self.settings.orchestrate.stale.saturating_mul(crate::queue::SLOT_WINDOW_FACTOR);
         let floor = crate::store::utc(std::time::SystemTime::now().checked_sub(window).unwrap_or(std::time::UNIX_EPOCH));
+        // The brief's `Ticket:` keys, kept for the lane's later events.
+        let tickets = crate::lanes::declared(l.brief).tickets;
+        if !tickets.is_empty() {
+            d.meta.push_str(&crate::trackers::sync::ticket_meta(&tickets));
+        }
         let mut w = self.store.writer()?;
         let recent = w.active_entries_since_no_body(LAUNCH_ENTRY, &floor)?;
         d.meta.push_str(&format!("slot: {}\n", crate::queue::next_launch_slot(recent.iter().map(|h| h.meta.as_str()))));
@@ -3553,6 +3993,15 @@ impl Hooks {
         w.create(&key, "journal", LAUNCH_ENTRY, &lane, &d, None)?;
         w.add_refs(&key, &[("lane".to_string(), lane.clone())])?;
         w.commit()?;
+        // Project tracking sync: a launch moves its tickets. Only queued here
+        // (one spool file); the sender runs apart and never holds the hook.
+        if !tickets.is_empty() {
+            if let Some(t) = self.settings.trackers.as_ref().filter(|t| t.sync.is_some()) {
+                use crate::trackers::sync::{queue_event, Event, Pending};
+                let p = Pending { lane: lane.clone(), event: Event::Launch, queue_key: None, tickets };
+                queue_event(t, &self.settings.store, &p);
+            }
+        }
         Ok(key)
     }
 
@@ -3571,6 +4020,8 @@ impl Hooks {
             if let Err(e) = crate::orchestrate::clear_finish(&self.store, &id) {
                 eprintln!("atlas agent cap: release record of {id}: {e}");
             }
+            // It runs on: its next real finish is scored again.
+            self.outcome_scored.remove(bare_agent(&id));
             // The point dropped it (and its session, when it was the last
             // agent) at the stop's refresh: it is listed again (#306 H4).
             self.restart_due = true;
@@ -3591,6 +4042,11 @@ impl Hooks {
         if self.is_agent(&id, transcript) {
             self.file_finish(&id);
             self.restart_due = true;
+            // The finish a stop with background work deferred (its arrays
+            // are the parent session's, so a sibling's work counts) is
+            // scored here; one already scored at its stop is not again.
+            let result = prompt.split("<result>").nth(1).and_then(|r| r.split("</result>").next()).unwrap_or("");
+            self.score_outcome_for(&id, transcript, &[result]);
         }
         let fresh = self.fresh_line(&id);
         let rest = self.journal_check(&id, transcript)?;
@@ -3622,18 +4078,29 @@ impl Hooks {
             || (!transcript.is_empty() && crate::orchestrate::subagents_dir(transcript).join(format!("agent-{bare}.meta.json")).is_file())
     }
 
-    /// Scores the dogfood log row of agent `ev.agent_id` at its real finish:
-    /// gates, PR, early stop, tokens and cost, then the PR events filed so far
-    /// ([`crate::judge_outcome`]). Best effort: a failure is reported and
-    /// changes nothing else.
-    fn score_outcome(&mut self, ev: &HookEvent) {
+    /// Scores the dogfood log row of agent `id` at its real finish, on
+    /// either path (its SubagentStop, or the task-notification after a stop
+    /// that had background work): gates, PR, early stop, tokens and cost,
+    /// then the PR events filed so far ([`crate::judge_outcome`]). A repeat
+    /// finish of a run already scored is a no-op. `parent` is the parent
+    /// session's transcript; `texts` are the finish's own report texts (the
+    /// notification's result, or the stop's last message), read with the
+    /// report the agent handed back through a tool for an early stop. Best
+    /// effort: a failure is reported and changes nothing else.
+    fn score_outcome_for(&mut self, id: &str, parent: &str, texts: &[&str]) {
+        let id = bare_agent(id).to_string();
+        if self.outcome_scored.contains_key(&id) {
+            return;
+        }
         let Some(log) = self.settings.orchestrate.judge.log.clone() else { return };
         if !log.is_file() {
             return;
         }
+        let handback = self.handback_report.remove(&id).map(|(r, _)| r);
+        self.outcome_scored.insert(id.clone(), std::time::Instant::now());
         // The facts come from what this agent itself filed (its own keys, read
         // from its transcript), never from a sibling's entries in its lane.
-        let transcript = std::fs::read_to_string(subagent_transcript(&ev.transcript_path, &ev.agent_id));
+        let transcript = std::fs::read_to_string(subagent_transcript(parent, &id));
         let transcript_missing = transcript.is_err();
         let transcript = transcript.unwrap_or_default();
         let store = &self.store;
@@ -3643,14 +4110,16 @@ impl Hooks {
         };
         let mut facts = crate::judge_outcome::facts_for_agent(&transcript, &lookup);
         facts.transcript_missing = transcript_missing;
-        facts.early_stop |= ev.last_message.trim_start().starts_with("HANDOFF ");
-        if let Some((tokens, usd)) = crate::judge_outcome::spend(&transcript, ev.agent_id.strip_prefix("agent-").unwrap_or(&ev.agent_id)) {
+        // Under SubagentHandback the stop's last message is not the report:
+        // the handed-back report and the notification's result are read too.
+        facts.early_stop |= texts.iter().copied().chain(handback.as_deref()).any(|t| t.trim_start().starts_with("HANDOFF "));
+        if let Some((tokens, usd)) = crate::judge_outcome::spend(&transcript, &id) {
             facts.tokens = Some(tokens);
             facts.cost_usd = Some(usd);
         }
         // Stops skipped earlier on a held lock go first.
         let mut todo = std::mem::take(&mut self.outcome_skipped);
-        todo.push((ev.agent_id.clone(), facts, 0));
+        todo.push((id, facts, 0));
         let mut skipped = false;
         for (id, f, tries) in todo {
             if skipped {
@@ -3940,6 +4409,11 @@ impl Hooks {
         let f = |k: &str| ev.tool_input.get(k).and_then(Value::as_str).unwrap_or("");
         let kind = crate::judge_enforce::kind_of(&self.settings.orchestrate, brief, f("subagent_type"), f("isolation"));
         let s = self.settings.orchestrate.judge.classifier.clone();
+        // A brief writer is pinned (haiku/high): no classifier, and its
+        // brief, not written yet, is never read.
+        if kind == crate::judge_enforce::BRIEF_WRITER {
+            return crate::judge_enforce::decide_brief_writer(&crate::judge_enforce::ask(brief), f("model"), f("effort")).map(|a| Some((kind, a)));
+        }
         let cache = crate::taskjudge::score_cache(&self.settings.store);
         // A launch that names no brief is not scored, so no encoder loads.
         if s.source == crate::taskjudge::ScoreSource::Head && crate::taskjudge::names_brief_for(&crate::taskjudge::strip_judge(brief), kind)
@@ -3978,24 +4452,38 @@ impl Hooks {
             return crate::judge_enforce::decide_other(kind, scored, &ask, f("model"), f("effort")).map(|a| Some((kind, a)));
         }
         let counter = crate::judge_enforce::Counter::open(&self.settings.store, self.settings.orchestrate.judge.log.as_deref());
-        let spec = self
-            .settings
-            .orchestrate
-            .judge
-            .speculative
-            .as_ref()
-            .filter(|_| crate::taskjudge::read_brief_for(brief, kind).ok().flatten().is_some_and(|b| b.header.speculative()));
-        // The lane's last row is read only for a climb or a continue.
+        let header = crate::taskjudge::read_brief_for(brief, kind).ok().flatten().map(|b| b.header);
+        let spec = self.settings.orchestrate.judge.speculative.as_ref().filter(|_| header.as_ref().is_some_and(|h| h.speculative()));
+        // The lane's last row is read only for a climb, a continue or a fix round.
         let j = &self.settings.orchestrate.judge;
+        let lane = brief_lane(brief, &[]);
+        let brief_file = crate::taskjudge::brief_path_for(&crate::taskjudge::strip_judge(brief), kind)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let task = crate::judge_enforce::task_kind(&brief_file, lane.as_deref().unwrap_or(""), &ask);
+        // A fix round's parent is its PR's base launch: by PR number, brief
+        // stem, then lane (fix_parent); a climb or continue follows the
+        // lane's last row.
         let last = match ask {
-            crate::judge_enforce::Ask::Climb(..) | crate::judge_enforce::Ask::Continue(_) => crate::judge_enforce::last_for(
-                brief_lane(brief, &[]).as_deref(),
-                j.log.as_deref(),
-            ),
+            crate::judge_enforce::Ask::Climb(..) | crate::judge_enforce::Ask::Continue(_) => {
+                crate::judge_enforce::last_for(lane.as_deref(), j.log.as_deref())
+            }
+            _ if task == crate::judge_enforce::FIX => {
+                let acceptance = header.as_ref().and_then(|h| h.acceptance.as_deref()).unwrap_or("");
+                crate::judge_enforce::fix_parent_for(lane.as_deref(), j.log.as_deref(), &brief_file, acceptance)
+            }
             _ => Err("not read".into()),
         };
         let by_score = j.explore_every_by_score.iter().map(|(s, c)| (*s, (*c, counter.scores.get(s).copied().unwrap_or_default()))).collect();
-        let ctx = crate::judge_enforce::Ctx { since: counter.since, every: j.explore_every(), by_score, last, speculative: spec };
+        let ctx = crate::judge_enforce::Ctx {
+            since: counter.since,
+            every: j.explore_every(),
+            by_score,
+            last,
+            speculative: spec,
+            task,
+            kinds: counter.kinds.clone(),
+        };
         crate::judge_enforce::decide(scored, &s.map, &ask, f("model"), f("effort"), &ctx).map(|a| Some((kind, a)))
     }
 
@@ -4054,6 +4542,12 @@ impl Hooks {
         self.judge_rows = rest;
         for (_, log, row, admit, kind) in mine {
             self.write_and_count(&log, &row, &admit, &kind);
+        }
+        // Its Binding lines arrived: their rows are logged now.
+        for b in self.take_bound_held(ev) {
+            if let (Some(row), Some(l)) = (b.row, &self.log) {
+                let _ = l.send(row);
+            }
         }
     }
 
@@ -4665,8 +5159,22 @@ bytes: {}", report.len()),
         if !self.settings.compact.enabled {
             return Ok(());
         }
-        // First sight: read from where the transcript is now.
-        let c = self.agent_compact.entry(ev.agent_id.clone()).or_insert_with(|| AgentCompact { read: std::fs::metadata(path).map_or(0, |m| m.len()), ..AgentCompact::default() });
+        // First sight (a new agent, or one this process has not seen since
+        // it started): the transcript is read whole, once, and a compaction
+        // in it that no checkpoint of the agent's covers is owed its
+        // checkpoint and card (S2 of #479: one before a restart is not
+        // lost). The store unread, it is owed (the full Binding follows).
+        if !self.agent_compact.contains_key(&ev.agent_id) {
+            let (n, read) = boundaries_from(path, 0);
+            let written = if n == 0 {
+                0
+            } else {
+                self.store.lane(&format!("agent:{}", ev.agent_id)).map_or(0, |l| l.iter().filter(|h| crate::checkpoint::by_hook(h)).count())
+            };
+            self.agent_compact
+                .insert(ev.agent_id.clone(), AgentCompact { read, seen: usize::from(n > written), ..AgentCompact::default() });
+        }
+        let c = self.agent_compact.entry(ev.agent_id.clone()).or_default();
         let (n, read) = boundaries_from(path, c.read);
         c.read = read;
         c.seen += n;
@@ -4790,6 +5298,7 @@ bytes: {}", report.len()),
         if let Err(e) = crate::orchestrate::clear_finish(&self.store, id) {
             eprintln!("atlas agent cap: release record of {id}: {e}");
         }
+        self.outcome_scored.remove(id);
     }
 
     /// A SendMessage to an agent: refused past the agent's hard limit
@@ -4928,7 +5437,12 @@ fn make_token_table(conn: &crate::db::Connection, refused: &mut bool) -> bool {
     if *refused {
         let _ = crate::hook_budget::bound_within::<1>(conn);
     }
-    let made = match conn.execute_batch(crate::tokens::TOKEN_TABLE).and_then(|()| conn.execute_batch(crate::hook_gate::GATE_TABLE)) {
+    let made = match conn
+        .execute_batch(crate::tokens::TOKEN_TABLE)
+        .and_then(|()| conn.execute_batch(crate::hook_gate::GATE_TABLE))
+        .map_err(crate::Error::from)
+        .and_then(|()| crate::tokens::add_inject_hash(conn))
+    {
         Ok(()) => true,
         Err(e) => {
             eprintln!("atlas token log: {e}");
@@ -5032,6 +5546,27 @@ mod tests {
         assert_eq!(o.to_json("PostToolUse"), r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":{"stdout":"s"}}}"#);
         let i = HookAnswer { updated_input: Some(crate::json!({"command": "c"})), ..HookAnswer::default() };
         assert_eq!(i.to_json("PreToolUse"), r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"c"}}}"#);
+    }
+
+    /// A subagent's `recall {query}` gets its lane; an explicit lane, a key
+    /// lookup, another tool and a call with no lane known are left alone.
+    #[test]
+    fn a_subagents_recall_query_gets_its_lane() {
+        let q = crate::json!({"query": "widget cache", "limit": 4});
+        let got = recall_with_lane("mcp__atlas__recall", &q, Some("L-1")).unwrap();
+        assert_eq!(got.get("lane").and_then(Value::as_str), Some("L-1"));
+        assert_eq!(got.get("query").and_then(Value::as_str), Some("widget cache"));
+        assert_eq!(got.get("limit"), q.get("limit"));
+        assert!(recall_with_lane("mcp__plugin_atlas_atlas__recall", &q, Some("L-1")).is_some());
+        // Kept: the agent's own lane.
+        assert_eq!(recall_with_lane("mcp__atlas__recall", &crate::json!({"query": "w", "lane": "other"}), Some("L-1")), None);
+        // Main session (no lane), blank lane, key lookup, lane view, other tools.
+        assert_eq!(recall_with_lane("mcp__atlas__recall", &q, None), None);
+        assert_eq!(recall_with_lane("mcp__atlas__recall", &q, Some(" ")), None);
+        assert_eq!(recall_with_lane("mcp__atlas__recall", &crate::json!({"key": "k", "query": "w"}), Some("L-1")), None);
+        assert_eq!(recall_with_lane("mcp__atlas__recall", &crate::json!({"lane": "x"}), Some("L-1")), None);
+        assert_eq!(recall_with_lane("mcp__atlas__search", &q, Some("L-1")), None);
+        assert_eq!(recall_with_lane("mcp__other__recall", &q, Some("L-1")), None);
     }
 
     /// Every text a hook sends (a context from any path: records, the
@@ -5185,5 +5720,17 @@ mod gc_phase_tests;
 mod lane_cache_tests;
 
 #[cfg(test)]
+#[path = "hooks_sync_tests.rs"]
+mod sync_tests;
+
+#[cfg(test)]
 #[path = "hooks_gate_speed_tests.rs"]
 mod gate_speed_tests;
+
+#[path = "hooks_guided.rs"]
+mod guided;
+pub use guided::{GUIDED_CARD, GUIDED_NO_BRIEF, GUIDED_REVIEW_OWED, GUIDED_UNREVIEWED_MERGE};
+
+#[cfg(test)]
+#[path = "hooks_guided_tests.rs"]
+mod guided_tests;

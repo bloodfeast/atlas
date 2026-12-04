@@ -81,6 +81,9 @@ pub const THREADS: &[&str] = &[
     "atlas-calibrate",
     "atlas-update",
     "atlas-update-live",
+    "atlas-relay-in",
+    "atlas-relay-out",
+    "atlas-relay-reap",
     "atlas-tokens",
     "atlas-catch",
     "atlas-endsession",
@@ -88,6 +91,7 @@ pub const THREADS: &[&str] = &[
     "atlas-restart-warn",
     "atlas-hook-socket",
     "atlas-hook-conn",
+    "atlas-track-sync",
 ];
 
 /// The longest panic literal written, in characters.

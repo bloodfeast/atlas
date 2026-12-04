@@ -181,7 +181,7 @@ from 5 transcripts it gives the ledger ratio alone and says why. The rules are i
 | `lookup` | | an identifier's definitions (strongest first, each with the defining text) then mentions (newest first), source, path, heading path and line for each, plus `freshness`; `text_hits` when nothing is registered |
 | `ids` | | registered identifiers in natural order: kind, definition and occurrence counts, newest date; filters `prefix`, `pattern`, `kind`, `source` |
 | `list_sources` | | vaults and sources: root, globs, files and sections, last scan and index times, stale files |
-| `judge_task` | | the task judge's pick for an agent launch prompt (`prompt`; `kind`, else read from the prompt, `subagent_type` and `description`): scope, unknowns, model, effort, split, and a `Judge:` line to paste. Needs `orchestrate.judge.cells` |
+| `judge_task` | | the task judge's pick for an agent launch prompt (`prompt`; `kind`, else read from the prompt, `subagent_type` and `description`): scope, unknowns, model, effort, split, and a `Judge:` line to paste. Needs `orchestrate.judge.cells`, except for a brief writer (`kind: "brief-writer"` or a `Kind: brief-writer` line), which gets its fixed haiku/high pick without a brief being read. A date in a brief's name (`BRIEF_123_FIX1_2026-01-15.md`) is not a PR number |
 | `report_miss` | misses log | records what grep found and atlas did not: tool, query, what atlas returned, where it was found, reason |
 | `misses` | | the misses log, newest first: `open` (default), `resolved` or `all` |
 | `resolve_miss` | misses log | marks a miss resolved; the reason is the note. Misses are never deleted |

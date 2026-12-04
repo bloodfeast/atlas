@@ -230,7 +230,13 @@ pub fn hook_refusal(client: crate::clients::Client) -> Option<String> {
 /// socket by hand (a script run by the Bash tool) is not atlas, so its
 /// forged event is dropped; one that copies the binary to look like it is
 /// deliberate, which no check here stops ([`origin`]).
-pub fn peer_refusal(procs: &[(u32, u32, String)], peer: u32, owner: u32, started: impl Fn(u32) -> Option<u64> + Copy, runner: HookRunner) -> Option<String> {
+pub fn peer_refusal(
+    procs: &[(u32, u32, String)],
+    peer: u32,
+    owner: u32,
+    started: impl Fn(u32) -> Option<u64> + Copy,
+    runner: HookRunner,
+) -> Option<String> {
     let Some(row) = procs.iter().find(|p| p.0 == peer) else { return Some(format!("the peer process {peer} is gone")) };
     let name = exe_name(&row.2);
     if !name.starts_with("atlas") {
@@ -258,15 +264,33 @@ pub fn peer_policy() -> crate::hook_socket::Peer {
         let Some(&owner) = OWNER.get() else { return Ok(()) };
         let Some(peer) = peer else {
             // A system that reads no peer pid cannot be judged.
-            return if cfg!(any(target_os = "linux", target_os = "macos", windows)) { Err("the peer's process id is unknown".into()) } else { Ok(()) };
+            return if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+                Err("the peer's process id is unknown".into())
+            } else {
+                Ok(())
+            };
         };
         let procs = crate::platform::process::lineage(peer, WALK_DEPTH);
         peer_refusal(&procs, peer, owner, crate::platform::process::start_time, crate::platform::process::HOOK_RUNNER).map_or(Ok(()), Err)
     })
 }
 
+/// Tests: the owner tag a server marks itself under, in place of the Claude
+/// Code above it (`ATLAS_TEST_OWNER`, a live process's `<pid> <start>`).
+#[cfg(feature = "test-seams")]
+pub const TEST_OWNER_ENV: &str = "ATLAS_TEST_OWNER";
+
+#[cfg(feature = "test-seams")]
+fn test_owner() -> Option<String> {
+    std::env::var(TEST_OWNER_ENV).ok().filter(|t| !t.is_empty())
+}
+
 /// The tag of the Claude Code process above this one, or why there is none.
 pub fn owner_here() -> Result<String, String> {
+    #[cfg(feature = "test-seams")]
+    if let Some(t) = test_owner() {
+        return Ok(t);
+    }
     let procs = crate::platform::process::lineage(std::process::id(), WALK_DEPTH);
     session_pid(&procs, std::process::id(), crate::platform::process::start_time)
         .map(tag_of)
@@ -332,7 +356,12 @@ pub fn mark() -> String {
     let tag = server_tag();
     match owner_here().and_then(|owner| mark_in(&dir, &owner, &tag).map(|p| (owner, p))) {
         Ok((owner, p)) => {
-            if let Some(pid) = owner.split_whitespace().next().and_then(|p| p.parse().ok()) {
+            // Tests: a stand-in owner is no Claude Code to judge peers by.
+            #[cfg(feature = "test-seams")]
+            let stand_in = test_owner().is_some();
+            #[cfg(not(feature = "test-seams"))]
+            let stand_in = false;
+            if let Some(pid) = owner.split_whitespace().next().and_then(|p| p.parse().ok()).filter(|_| !stand_in) {
                 let _ = OWNER.set(pid);
             }
             let _ = SOCKET.set(socket_in(&dir, &tag));

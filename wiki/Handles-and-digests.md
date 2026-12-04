@@ -71,7 +71,7 @@ approves a call on the classifier's behalf.
 
 A handle id is a pure function of the bytes, the kind and the command, so the same output stored twice is the
 same handle. Every slice is capped (8 KB) and says how many lines it cut. The store keeps 512 MB, least
-recently used first out, and drops handles unused for 7 days. Each limit is a `lean` key on
+recently used first out (handles used in the same second go by the later use), and drops handles unused for 7 days. Each limit is a `lean` key on
 [[Configuration reference]].
 
 ## PR reviews

@@ -14,6 +14,75 @@ Sections are not written here by hand. Each pull request adds a fragment, `chang
 and section, and `cargo xtask version` folds the pending fragments into one section for the next release, in
 the order above, and sets the version by replaying them in merge order (`changes/README.md`).
 
+## v0.16.0
+
+### Highlights
+
+- **A subagent starts with the Binding, and `recall {query}` answers with the ruling that holds.** A subagent in a declared lane is given its Binding by default; a hit on a replaced record is answered by its live successor, tagged with the title it replaced, and a subagent's recall puts its own lane's records first. On the 108-question lane eval, a small local reader given the Binding and these hits answered 79 correctly against 54 with the earlier hits (sign test p .0001), and 29 of 30 trap questions against 5 of 30. `recall.subagent_context = "recall"` and `memory.rules: false` each restore the old behaviour. See Binding and live recall on the wiki.
+- **A resumed subagent is sent only the Binding lines it has not seen.** A replay of 15 days of Binding rows put the subagent PreToolUse injection at 24,705 tokens instead of 264,445 (-90.7%), and the delta's state survives a Stop.
+- **Jira status follows the lane's journal.** A launch, a pull request and a merge move the linked issues, as a dry run until you turn it on.
+
+### Upgrade notes
+
+- **`recall {query}` hits change with `memory.rules` unset.** A hit on a replaced record now shows its successor
+  with a `[replaces KEY: "TITLE"]` tag instead of the replaced record, and `lane` with `query` ranks that lane's
+  records first instead of returning the lane view. A subagent's `recall {query}` gets its own lane added by the
+  hook when it passes none. Setting `memory.rules: false` restores the old answer, the lane view included. The
+  hooks and the sync are unchanged.
+- **`recall.subagent_context` now defaults to `"binding"`.** A subagent that used to get the recall view (lane
+  views and pointers) now gets its lane's Binding block, or the keys its brief names when it declares no lane. When
+  there is no Binding to give (no lane and no keys, no Binding compiler, or an empty block), it gets the old recall
+  view instead. Set `"subagent_context": "recall"` under `recall` for the old behaviour. The warning about a missing
+  Binding compiler now shows only when `"binding"` is set in the config and no compiler runs.
+
+### Features
+
+- **Jira status follows the lane's journal.** A `Ticket: PROJ-123` line in a brief's header links the lane to its
+  issues; with `project_tracking.atlassian.sync` set, a launch moves them to your in-progress status, a `pr:` commit
+  entry to in review, and a merged-PR entry (`pr:REF merged`) or `queue: KEY done` (the issues linked to KEY only) to
+  done, through the same allow-list as `atlas track transition`. It journals what it would do and sends nothing until
+  you set `sync.dry_run` to false; an issue already at or past the target is left alone. A hook or journal call only
+  queues the event (one small spool file, about 0.35 ms); a detached `atlas track sync --drain`, started
+  from a server thread, makes the two reads and one POST per issue and journals the outcome, so a slow Jira never
+  holds a launch or a journal answer.
+- **A subagent-sized atlas skill.** `cargo xtask skill` now also writes `skills/atlas-agent/SKILL.md`, 4,090 bytes against the full skill's 9,976: the habits, journal kinds, handoff and refs an agent in a lane needs, without the lanes, queue and compaction matter. A subagent loads it instead of `atlas`, about 1,470 fewer tokens per load. The server instructions and the orchestrate skill's brief name it.
+- **`recall {query}` answers with the ruling that holds.** A hit on a replaced record is answered by its live
+  successor, tagged `[replaces KEY: "TITLE"]` with the replaced record's title, and a call that passes `lane` beside
+  `query` puts that lane's records (and its sub-lanes') first. On the 108-question lane eval, the Binding with these
+  hits answers 79 correctly against 54 for the Binding with today's hits (a small local reader; sign test p .0001;
+  the Binding is the default for a subagent in a declared lane), and 18 of 20 against 14 with a Claude reader. Set `memory.rules` to `false` for the answer as it was.
+- **The task judge spreads its explore launches over task kinds by rate, and routes fix rounds a class lower.** A due explore falls on a kind of task (fix round, fresh build, continuation, research, release ship) explored at or below the overall rate, so common and rare kinds are explored alike. A fix round runs at or below its parent launch's cell, the parent being its PR's base launch, found by PR number, then brief name, then lane, so a second round is never capped from the first. Briefs named `FINISH` count as continuations. Each dogfood row records its task kind, the fix round's parent and how it was matched (`parent_match`).
+- **Brief writers are their own kind for the task judge.** A brief-writer launch runs at haiku/high without scoring a brief that does not exist yet, is never explored, and logs `brief-writer` rather than research.
+- **A long session picks up a staged update without `/mcp` reconnect.** When the hourly check stages a newer atlas, the running server hands the session to it between two requests: the conversation, its profile and any input already sent carry over, and the client is told the tool list may have changed. Until then the status line badge shows the staged version, then the version now serving; only when the swap cannot happen (it failed three times, or the new release speaks another handover protocol) does it say `/mcp to reconnect`, as before. A busy moment is no failure: the swap waits for a pause between calls. This works from the first release with this change onward, for every release a session sees: the first server stays as the session's relay and does each later swap itself, ending the process it replaces.
+- **Orchestrating is guided by default, with nudges that never block.** A session's first agent launch gets a
+  short card on the loop the orchestrate skill teaches (brief, judge, launch, review at hand-back, merge). A
+  builder launch with no brief is pointed to the brief template, a builder that hands back an unreviewed pull
+  request gets a ready reviewer launch, and merging a head no review has read gets a warning; each is said once a
+  session. The agent caps and every gate stay off until you turn them on. Set `orchestrate.guided: false` to
+  turn the nudges off.
+- **`atlas brief --ticket KEY --out PATH` drafts a brief from a tracker issue.** With project tracking
+  configured, it writes a compact builder brief (at most 3 KB) with the judge header, acceptance taken from the
+  ticket's acceptance criteria or description, a `Ticket:` line, and a guessed kind and lane for you to confirm.
+
+### Fixes
+
+- **A resumed subagent is sent only the Binding lines it has not seen.** With `recall.subagent_context = "binding"`, a resumed agent's first tool call used to re-send the whole block each time. It now gets only the records whose `key@hash` it was not already sent, nothing when its lane has not moved, and the full block once after the agent's own compaction, including one that happened before the hook process restarted. Only the lines an answer actually delivers count as sent: a line the 9000-character cap cuts comes at the next resume, and the cut is counted on the block's `+N more` line. An answer that never arrived (past the hook's time budget, or given up on by its connection) counts none of its lines as sent, and a single line longer than the cap goes alone, cut, with its key. A fresh agent still gets the whole block. On a 15-day replay of the Binding rows, with the cap, the subagent PreToolUse injection fell 90.7% (264k to 25k tokens); the replayed log has no subagent compaction, so the resends after one are not in that figure.
+- **A resumed subagent keeps its Binding delta across a Stop, and idle agents no longer hold state for the process.** A compaction before a Stop is no longer hidden by a late token-log row; per-agent compaction state is dropped after 24 hours idle; a Binding record that fits alone is no longer cut because its header took the room.
+- **The handle listing and eviction follow last use on a clock tie.** A handle read or stored again in the same second as a newer one now lists first and is evicted last.
+- **Subagent recall with a lane is faster**: answers unchanged, p50 54.1 -> 32.2 ms
+- **The task judge's outcome writer now scores every hand-back, once.** A subagent that finishes while a sibling's background work runs is scored when its completion notice arrives, a second finish of the same run leaves the log alone, a resumed agent is scored again, an early stop is read from the report handed back through SubagentHandback, and "gates: 1 fail (fixed, rerun green)" counts as a pass.
+- **The task judge answers a brief writer without its brief.** `note op=judge` now gives a brief-writer launch
+  its fixed haiku/high pick, without reading the brief it has not written yet, where it used to fail on the
+  missing file. It also accepts `kind: "brief-writer"`. A fix brief whose name carries a date
+  (`BRIEF_123_FIX1_2026-01-15.md`) no longer counts the date as PR numbers.
+- **Guided mode checks a merge's head only once a session.** Running the same `gh pr merge` again no longer looks
+  up the PR's head with `gh` each time. The unreviewed-merge warning is still said once a session.
+- **Guided mode's memory stays bounded.** It keeps at most 256 lines it has said, and when a new session starts it
+  drops the old session's lines and queued reminders, so a long-running server does not grow.
+- **The review-owed reminder names the PR a builder opened.** A hand-back that mentions an older PR ("Rebased on
+  PR #487") is owed a review only for the PR it opened. A PR link is matched by its repo, so a review of another
+  repo's PR with the same number no longer counts.
+
 ## v0.15.0
 
 ### Highlights

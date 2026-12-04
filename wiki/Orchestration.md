@@ -1,7 +1,10 @@
 Orchestrated mode is for a Claude Code session that delegates its work to subagents. The main session plans,
 delegates, verifies and merges. Subagents do the work in **lanes**, and atlas keeps the state between them:
-lane journals, handoffs and recall. It is off by default. `atlas --setup`, `atlas settings orchestrate` and
-the first session ask whether you want it, and nothing is on until you say yes (see [[Install and setup]]).
+lane journals, handoffs and recall. A default install gets guided nudges
+(`orchestrate.guided`, on by default): a short first-run card on a session's first agent launch and advisory
+lines, each said once a session and never a block. The agent caps, the gates and the judge stay off until you
+turn them on. `atlas --setup`, `atlas settings orchestrate` and the first session ask whether you want the
+rest, and nothing more is on until you say yes (see [[Install and setup]]).
 The `orchestrate` skill teaches the session to work this way. The keys are in [[Configuration reference]].
 
 ## Lanes
@@ -115,7 +118,7 @@ Every turn re-reads an agent's whole context, so the `orchestrate` skill's brief
 anchor; logs to a file, with the tail and a failure grep read and the path cited; images downscaled or
 cropped before reading; a brief or review read once in full; shared scratch files prefixed with the lane or
 PR; new work stopped before the handoff point. The `atlas` skill keeps the atlas-specific part beside its
-context limits.
+context limits. A subagent loads the smaller `atlas-agent` skill instead (`cargo xtask skill` writes both): the habits, journal kinds, handoff and refs an agent in a lane needs, 4,090 bytes against the full skill's 9,976, about 1,470 fewer tokens per load.
 
 The brief's **Journal and limits** step (step 6) asks for `pr:N head:SHA` when a PR opens and on each head
 move, and, before an agent ends a turn to wait on its own background job, a `note` whose first line is

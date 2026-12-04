@@ -171,7 +171,9 @@ fn a_session_budget_stops_injection_once_spent() {
 #[test]
 fn a_subagent_gets_recall_from_the_parents_brief_and_its_lane() {
     let t = Temp::new("hook-brief");
-    let s = settings(t.path());
+    let mut s = settings(t.path());
+    // The launch answers nothing of its own (no guided first-run card).
+    s.orchestrate.guided = false;
     seed(&s);
     let mut h = Hooks::open(s).unwrap();
     let brief = "Lane: build-7\nContinue the gadget exporter: it writes with temp files and renames them into place.";
@@ -988,7 +990,7 @@ fn a_kind_change_drops_the_record() {
     let (_t, _s, mut store, m) = embedded("vec-kind");
     assert!(store.conn().execute("UPDATE records SET kind = 'journal' WHERE key = 'rules:r00001'", []).is_err(), "a kind never changes in place");
     let mut v = RecVecs::load(&store, &m.id, m.dim).unwrap();
-    for (n, (old, key, kind)) in [("rules:r00001", "journal:build-7:0003", "journal"), ("rules:r00002", "layout:b00001", "block")].into_iter().enumerate() {
+    for (n, (old, key, kind)) in [("rules:r00001", "journal:build-7:0010", "journal"), ("rules:r00002", "layout:b00001", "block")].into_iter().enumerate() {
         let mut w = store.writer().unwrap();
         w.supersede(&[old.to_string()], key, kind, "build-7", "", &draft("moved", "- now a different kind.\n"), None).unwrap();
         w.commit().unwrap();
@@ -2574,11 +2576,11 @@ fn a_new_or_cleared_session_gets_the_resume_card() {
         };
         add("journal:build-7:0001", "journal", "build-7", "brief", "Build the gadget exporter");
         add("journal:build-7:0002", "journal", "build-7", "question", "Which format does the exporter write?");
-        add("journal:build-7:0003", "journal", "build-7", "question", "Answered already?");
+        add("journal:build-7:0010", "journal", "build-7", "question", "Answered already?");
         add("journal:build-7:0004", "journal", "build-7", "decision", "Yes");
         add("handoff:build-7:001", "handoff", "build-7", "", "Exporter half done");
         add("journal:session:abc:0001", "journal", "session:abc", "checkpoint", "a checkpoint");
-        w.add_refs("journal:build-7:0004", &[("answers".into(), "journal:build-7:0003".into())]).unwrap();
+        w.add_refs("journal:build-7:0004", &[("answers".into(), "journal:build-7:0010".into())]).unwrap();
         drop(w.commit());
         let launch = atlas::queue::Launch { kind: atlas::orchestrate::Kind::Builder, lane: Some("build-7"), description: "finish the exporter", subagent_type: "", prompt: "Lane: build-7\nFinish the exporter.", session: "s0", class_meta: "" };
         atlas::queue::add(&mut store, &launch).unwrap();
@@ -2592,7 +2594,7 @@ fn a_new_or_cleared_session_gets_the_resume_card() {
     assert!(card.contains("atlas resume card"), "{card}");
     assert!(card.contains("build-7 (1 question, handoff:build-7:001)"), "{card}");
     assert!(card.contains("- open questions for the user: journal:build-7:0002\n"), "{card}");
-    assert!(!card.contains("journal:build-7:0003"), "an answered question is not open: {card}");
+    assert!(!card.contains("journal:build-7:0010"), "an answered question is not open: {card}");
     assert!(!card.contains("session:abc"), "a session lane is not a live lane: {card}");
     assert!(card.contains("- work queue: 1 waiting"), "{card}");
     assert!(!card.contains("other handoffs"), "the lanes line names the only handoff: {card}");
@@ -3409,6 +3411,8 @@ use atlas::memory::settings::SubagentContext;
 fn context_settings(dir: &Path, mode: SubagentContext) -> Settings {
     let mut s = settings(dir);
     s.recall.subagent_context = mode;
+    // Named here, so set as a config that names it.
+    s.recall.subagent_context_set = true;
     s
 }
 
@@ -3486,7 +3490,9 @@ const GADGET_BLOCK: &str = "atlas binding: lane build-7\n- task: Continue the ga
 #[test]
 fn a_binding_subagent_gets_its_lanes_block_only() {
     let t = Temp::new("bo2-only");
-    let s = context_settings(t.path(), SubagentContext::Binding);
+    let mut s = context_settings(t.path(), SubagentContext::Binding);
+    // The launch answers nothing of its own (no guided first-run card).
+    s.orchestrate.guided = false;
     seed(&s);
     let a = Agents::new(t.path());
     let mut h = Hooks::open(s).unwrap();
@@ -3651,7 +3657,167 @@ fn subagent_context_is_read_from_the_config() {
     }
     assert!(read("\"lanes\"").is_err());
     let d = settings(t.path());
-    assert_eq!((d.recall.subagent_context, d.recall.main_lane_bytes), (SubagentContext::Recall, 0));
+    assert_eq!((d.recall.subagent_context, d.recall.main_lane_bytes), (SubagentContext::Binding, 0));
+    assert!(!d.recall.subagent_context_set);
+    assert!(config_settings(t.path(), r#""subagent_context": "binding""#).recall.subagent_context_set);
+}
+
+/// The no-compiler warning is for a "binding" the user set, and names the
+/// Recall fallback; the default with no compiler is not warned.
+#[test]
+fn only_an_explicit_binding_with_no_compiler_is_warned() {
+    let t = Temp::new("bd-warn");
+    assert_eq!(Hooks::open(settings(t.path())).unwrap().binding_warning(), None);
+    assert_eq!(Hooks::open(config_settings(t.path(), "")).unwrap().binding_warning(), None);
+    for s in [config_settings(t.path(), r#""subagent_context": "binding""#), context_settings(t.path(), SubagentContext::Binding)] {
+        let w = Hooks::open(s).unwrap().binding_warning();
+        assert!(w.is_some_and(|w| w.contains("\"binding\"") && w.contains("Recall")), "{w:?}");
+    }
+}
+
+// ---- BINDING-DEFAULT: "binding" is the default, with the Recall answer
+// only when the Binding would be empty (journal:ATLAS-RELEASE:0793, 0798)
+
+/// [`settings`] read from a config of `recall` keys `json` (an object's
+/// inside, `""` for none), so a mode is set the way a user sets it.
+fn config_settings(dir: &Path, json: &str) -> Settings {
+    let c = atlas::config::Config::parse(&format!(r#"{{"recall": {{{json}}}}}"#), dir).unwrap();
+    let mut s = Settings::from_config(Some(&c), &dir.join("state").join("index.sqlite")).unwrap();
+    let d = settings(dir);
+    s.snapshot_secs = d.snapshot_secs;
+    s.recall.fts_floor = d.recall.fts_floor;
+    s.recall.hybrid_fts_floor = d.recall.hybrid_fts_floor;
+    s.compact.claude = d.compact.claude;
+    s
+}
+
+/// The context a subagent launched with `brief` is given at its start, in
+/// session `sid` as agent `agent`.
+fn start_context(h: &mut Hooks, brief: &str, sid: &str, agent: &str) -> String {
+    h.handle(&HookEvent { tool_name: "Agent".into(), tool_prompt: brief.into(), session_id: sid.into(), ..ev("PreToolUse") });
+    h.handle(&HookEvent { agent_id: agent.into(), agent_type: "general-purpose".into(), session_id: sid.into(), ..ev("SubagentStart") })
+        .context
+}
+
+/// What mode `"recall"` gives a subagent launched with `brief` (its own
+/// session and agent ids, so nothing is deduplicated against the other).
+fn recall_answer(dir: &Path, brief: &str) -> String {
+    let mut h = Hooks::open(config_settings(dir, r#""subagent_context": "recall""#)).unwrap();
+    start_context(&mut h, brief, "s-recall", "a-recall")
+}
+
+/// "recall" and "off" set in the config stay opt-outs, compiler or not.
+#[test]
+fn recall_and_off_set_in_the_config_are_opt_outs() {
+    let t = Temp::new("bd-optout");
+    seed(&settings(t.path()));
+    let mut today = Hooks::open(context_settings(t.path(), SubagentContext::Recall)).unwrap();
+    let want = start_context(&mut today, GADGET, "s1", "a1");
+    assert!(want.contains("lane build-7"), "{want}");
+    let mut recall = Hooks::open(config_settings(t.path(), r#""subagent_context": "recall""#)).unwrap();
+    recall.set_binding(Some(stub_binding()));
+    assert_eq!(start_context(&mut recall, GADGET, "s2", "a2"), want);
+    let mut off = Hooks::open(config_settings(t.path(), r#""subagent_context": "off""#)).unwrap();
+    off.set_binding(Some(stub_binding()));
+    assert_eq!(start_context(&mut off, GADGET, "s3", "a3"), "");
+}
+
+/// A brief that names keys but declares no lane is still a Binding answer
+/// (the keys-only block, compiled with lane `""`), not the Recall one.
+#[test]
+fn a_brief_with_keys_and_no_lane_gets_the_keys_only_binding() {
+    let t = Temp::new("bd-keys");
+    let s = config_settings(t.path(), "");
+    seed(&s);
+    let brief = "Continue the gadget exporter for build-7.\nSee journal:build-7:0001.";
+    let mut h = Hooks::open(s).unwrap();
+    h.set_binding(Some(Box::new(|_, brief, lane| {
+        Ok(if lane.is_empty() && brief.contains("journal:") {
+            "atlas binding: keys\n- journal:build-7:0001\n".to_string()
+        } else {
+            String::new()
+        })
+    })));
+    assert_eq!(start_context(&mut h, brief, "s1", "a1"), "atlas binding: keys\n- journal:build-7:0001\n");
+}
+
+/// A compiler error gives no block: the start is the Recall answer.
+#[test]
+fn a_binding_compiler_error_falls_back_to_recall() {
+    let t = Temp::new("bd-err");
+    let s = config_settings(t.path(), "");
+    seed(&s);
+    let mut h = Hooks::open(s).unwrap();
+    h.set_binding(Some(Box::new(|_, _, lane| Err(atlas::Error::Db(format!("no binding for {lane}"))))));
+    let want = recall_answer(t.path(), GADGET);
+    assert!(want.contains("lane build-7"), "{want}");
+    assert_eq!(start_context(&mut h, GADGET, "s1", "a1"), want);
+}
+
+/// No lane and no keys: the compiler gives an empty block, so the start is
+/// what mode "recall" gives.
+#[test]
+fn no_lane_and_no_keys_falls_back_to_recall() {
+    let t = Temp::new("bd-nolane");
+    let s = config_settings(t.path(), "");
+    seed(&s);
+    let brief = "Continue the gadget exporter for build-7: it writes with temp files.";
+    let mut h = Hooks::open(s).unwrap();
+    h.set_binding(Some(Box::new(|_, _, lane| Ok(if lane.is_empty() { String::new() } else { format!("atlas binding: lane {lane}\n") }))));
+    let want = recall_answer(t.path(), brief);
+    assert!(!want.is_empty());
+    assert_eq!(start_context(&mut h, brief, "s1", "a1"), want);
+}
+
+/// A declared lane whose block is empty: the start is the Recall answer.
+#[test]
+fn a_declared_lane_with_an_empty_binding_falls_back_to_recall() {
+    let t = Temp::new("bd-empty");
+    let s = config_settings(t.path(), "");
+    seed(&s);
+    let mut h = Hooks::open(s).unwrap();
+    h.set_binding(Some(Box::new(|_, _, _| Ok(String::new()))));
+    let want = recall_answer(t.path(), GADGET);
+    assert!(want.contains("lane build-7"), "{want}");
+    assert_eq!(start_context(&mut h, GADGET, "s1", "a1"), want);
+}
+
+/// No compiler set: the start is the Recall answer, and Recall's own size
+/// (over the Binding's cap) is not cut.
+#[test]
+fn no_binding_compiler_falls_back_to_recall_uncapped() {
+    let t = Temp::new("bd-nocomp");
+    let mut s = config_settings(t.path(), r#""lane_budget_tokens": 20000"#);
+    long_lane(&s, "ALPHA", 40);
+    s.recall.lane_budget_tokens = 20_000;
+    let brief = "Lane: ALPHA\nContinue the widget exporter.";
+    let mut h = Hooks::open(s).unwrap();
+    let got = start_context(&mut h, brief, "s1", "a1");
+    let mut recall = config_settings(t.path(), r#""subagent_context": "recall", "lane_budget_tokens": 20000"#);
+    recall.recall.lane_budget_tokens = 20_000;
+    let want = start_context(&mut Hooks::open(recall).unwrap(), brief, "s2", "a2");
+    assert!(want.chars().count() > atlas::hooks::SUBAGENT_CONTEXT_CHARS, "{} chars", want.chars().count());
+    assert_eq!(got, want);
+    assert!(!got.contains("more over the size cap"), "{got}");
+}
+
+/// A resumed agent whose lane has not moved gets nothing (the #479 delta),
+/// not the Recall answer, in the default mode.
+#[test]
+fn a_resume_with_an_empty_delta_does_not_fall_back() {
+    let t = Temp::new("bd-resume");
+    let s = config_settings(t.path(), "");
+    seed(&s);
+    let a = Agents::new(t.path());
+    let mut h = Hooks::open(s).unwrap();
+    h.set_binding(Some(lane_binding()));
+    a.launch(&mut h, "tA", GADGET);
+    a.agent("a1", Some("tA"), GADGET);
+    let first = a.start(&mut h, "a1").context;
+    assert!(first.contains("journal:build-7:0001@"), "{first}");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+    assert_eq!(a.start(&mut h, "a1").context, "");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
 }
 
 /// Seeds lane `lane` with `n` decisions of long bodies.
@@ -4392,4 +4558,440 @@ fn an_undone_start_s_logged_rows_are_not_read_back() {
     let c = a.tool(&mut h, "b").context;
     assert!(c.starts_with("atlas: correction:"), "{c}");
     assert!(c.contains("rules:r00001"), "the other launch's rows were read back: {c}");
+}
+
+// ---- RESUME-DELTA: a resume is sent only the Binding lines it has not seen
+
+/// A compiler that lists a lane's records, one `key@sha: title` line each.
+fn lane_binding() -> atlas::hooks::BindingFn {
+    Box::new(|store, _, lane| {
+        let mut out = format!("atlas binding: lane {lane}\n");
+        for h in store.lane(lane)?.into_iter().filter(|h| h.sub != "checkpoint" && h.sub != "launch") {
+            out.push_str(&format!("- {}@{}: {}\n", h.key, &h.sha[..12], h.title));
+        }
+        Ok(out)
+    })
+}
+
+/// Writes record `key` to lane `lane`, dated after anything sent before.
+fn write_lane_record(s: &Settings, key: &str, lane: &str, sub: &str) {
+    let mut store = MemoryStore::open(&s.store).unwrap();
+    let mut w = store.writer().unwrap();
+    let d = Draft {
+        title: format!("title of {key}"),
+        time: Some("2099-01-01T00:00:00.000Z".into()),
+        reason: "resume delta".into(),
+        author: "t".into(),
+        client: "t".into(),
+        ..Draft::default()
+    };
+    w.create(key, "journal", sub, lane, &d, None).unwrap();
+    drop(w.commit());
+}
+
+/// A started agent `a1` on lane build-7 that was sent the full Binding.
+fn delta_setup(name: &str, compact: bool) -> (Temp, Settings, Agents, Hooks) {
+    let t = Temp::new(name);
+    let mut s = context_settings(t.path(), SubagentContext::Binding);
+    s.compact.enabled = compact;
+    seed(&s);
+    let a = Agents::new(t.path());
+    let mut h = Hooks::open(s.clone()).unwrap();
+    h.set_binding(Some(lane_binding()));
+    a.launch(&mut h, "tA", GADGET);
+    a.agent("a1", Some("tA"), GADGET);
+    let first = a.start(&mut h, "a1").context;
+    assert!(first.contains("journal:build-7:0001@") && first.contains("journal:build-7:0002@"), "{first}");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+    (t, s, a, h)
+}
+
+#[test]
+fn a_resume_with_no_change_sends_no_binding() {
+    let (_t, _s, a, mut h) = delta_setup("rd-none", false);
+    a.start(&mut h, "a1");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+}
+
+#[test]
+fn a_resume_after_a_new_record_sends_only_that_line() {
+    let (_t, s, a, mut h) = delta_setup("rd-new", false);
+    write_lane_record(&s, "journal:build-7:0010", "build-7", "decision");
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("journal:build-7:0010@"), "{c}");
+    assert!(!c.contains("journal:build-7:0001@") && !c.contains("journal:build-7:0002@"), "{c}");
+}
+
+#[test]
+fn a_resume_after_a_subagent_compaction_sends_the_full_binding_once() {
+    let (_t, _s, a, mut h) = delta_setup("rd-compact", true);
+    h.handle(&HookEvent { agent_id: "a1".into(), trigger: "auto".into(), transcript_path: a.tp(), ..ev("PreCompact") });
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("journal:build-7:0001@") && c.contains("journal:build-7:0002@"), "{c}");
+    a.start(&mut h, "a1");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+}
+
+#[test]
+fn a_fresh_agent_still_gets_the_full_binding() {
+    let (_t, _s, a, mut h) = delta_setup("rd-fresh", false);
+    a.launch(&mut h, "tB", GADGET);
+    a.agent("b1", Some("tB"), GADGET);
+    let c = a.start(&mut h, "b1").context;
+    assert!(c.contains("journal:build-7:0001@") && c.contains("journal:build-7:0002@"), "{c}");
+}
+
+// ---- RESUME-DELTA fix round 1 (review of #479)
+
+/// [`delta_setup`] with compiler `bind`.
+fn delta_with(name: &str, compact: bool, bind: fn() -> atlas::hooks::BindingFn) -> (Temp, Settings, Agents, Hooks) {
+    let t = Temp::new(name);
+    let mut s = context_settings(t.path(), SubagentContext::Binding);
+    s.compact.enabled = compact;
+    seed(&s);
+    let a = Agents::new(t.path());
+    let mut h = Hooks::open(s.clone()).unwrap();
+    h.set_binding(Some(bind()));
+    a.launch(&mut h, "tA", GADGET);
+    a.agent("a1", Some("tA"), GADGET);
+    let first = a.start(&mut h, "a1").context;
+    assert!(first.contains("journal:build-7:0001@") && first.contains("journal:build-7:0002@"), "{first}");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+    (t, s, a, h)
+}
+
+/// A new hook process (a restart): the old one's rows are flushed first.
+fn reopen(s: &Settings, h: Hooks, bind: fn() -> atlas::hooks::BindingFn) -> Hooks {
+    drop(h);
+    let mut h = Hooks::open(s.clone()).unwrap();
+    h.set_binding(Some(bind()));
+    h
+}
+
+/// [`lane_binding`] with each record line padded to 4400 characters: two
+/// fit the 9000-character cap alone, not after a compaction's card.
+fn padded_binding() -> atlas::hooks::BindingFn {
+    Box::new(|store, _, lane| {
+        let mut out = format!("atlas binding: lane {lane}\n");
+        for h in store.lane(lane)?.into_iter().filter(|h| h.sub != "checkpoint" && h.sub != "launch") {
+            let line = format!("- {}@{}: {} ", h.key, &h.sha[..12], h.title);
+            out.push_str(&format!("{line}{}\n", "x".repeat(4400 - line.len())));
+        }
+        out.push_str("+3 more decisions: recall lane=build-7\n");
+        Ok(out)
+    })
+}
+
+/// A block with sections: journal:build-7:0001 under a `Scenario:`, the
+/// lane's other records under a lane header, then a `+N more` line.
+fn sectioned_binding() -> atlas::hooks::BindingFn {
+    Box::new(|store, _, lane| {
+        let mut out = format!("atlas binding: lane {lane}\n");
+        let heads: Vec<_> = store.lane(lane)?.into_iter().filter(|h| h.sub != "checkpoint" && h.sub != "launch").collect();
+        for h in heads.iter().filter(|h| h.key.ends_with(":0001")) {
+            out.push_str(&format!("Scenario: one\nnamed: {}@{}: {}\n", h.key, &h.sha[..12], h.title));
+        }
+        out.push_str(&format!("lane {lane} (the brief names it; recall lane={lane} for the rest):\n"));
+        for h in heads.iter().filter(|h| !h.key.ends_with(":0001")) {
+            out.push_str(&format!("- {}@{}: {}\n", h.key, &h.sha[..12], h.title));
+        }
+        out.push_str("+3 more decisions: recall lane=build-7\n");
+        Ok(out)
+    })
+}
+
+/// M1: a line the 9000-character cap cut after a compaction's card took
+/// its room is not noted as sent: the next resume brings it, and the cut
+/// is counted on the `+N more` line.
+#[test]
+fn a_line_the_cap_cut_comes_at_the_next_resume() {
+    let (_t, _s, a, mut h) = delta_with("rf1-cap", true, padded_binding);
+    h.handle(&HookEvent { agent_id: "a1".into(), trigger: "auto".into(), transcript_path: a.tp(), ..ev("PreCompact") });
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("atlas checkpoint") && c.contains("journal:build-7:0001@"), "{c}");
+    assert!(!c.contains("journal:build-7:0002@"), "the cap cuts the second line: {c}");
+    assert!(c.chars().count() <= atlas::hooks::SUBAGENT_CONTEXT_CHARS, "{}", c.chars().count());
+    a.start(&mut h, "a1");
+    let next = a.tool(&mut h, "a1").context;
+    assert!(next.contains("journal:build-7:0002@") && !next.contains("journal:build-7:0001@"), "the cut line comes next: {next}");
+    assert!(c.contains("+1 more over the size cap: sent at the next resume; +3 more decisions: recall lane=build-7"), "{c}");
+}
+
+/// S1: what was sent is judged by key@hash: a new version with a
+/// back-dated time is still sent.
+#[test]
+fn a_new_version_written_back_dated_is_still_sent() {
+    let (_t, s, a, mut h) = delta_with("rf1-backdate", false, lane_binding);
+    {
+        let mut store = MemoryStore::open(&s.store).unwrap();
+        let mut w = store.writer().unwrap();
+        let d = Draft {
+            title: "Build the gadget exporter, revised".into(),
+            time: Some("2000-01-01T00:00:00.000Z".into()),
+            reason: "back-dated".into(),
+            author: "t".into(),
+            client: "t".into(),
+            ..Draft::default()
+        };
+        w.revise("journal:build-7:0001", None, &d).unwrap();
+        drop(w.commit());
+    }
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("journal:build-7:0001@") && c.contains("revised"), "{c}");
+    assert!(!c.contains("journal:build-7:0002@"), "{c}");
+}
+
+/// S2: a new hook process reads what was sent from the token log: no
+/// change sends nothing, a new record sends only its line.
+#[test]
+fn a_new_hook_process_reads_what_was_sent() {
+    let (_t, s, a, h) = delta_with("rf1-restart", false, lane_binding);
+    let mut h = reopen(&s, h, lane_binding);
+    a.start(&mut h, "a1");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+    write_lane_record(&s, "journal:build-7:0010", "build-7", "decision");
+    let mut h = reopen(&s, h, lane_binding);
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("journal:build-7:0010@"), "{c}");
+    assert!(!c.contains("journal:build-7:0001@") && !c.contains("journal:build-7:0002@"), "{c}");
+}
+
+/// The agent's own transcript, where its compaction boundary is written.
+fn agent_transcript(t: &Temp, id: &str) -> PathBuf {
+    t.path().join("proj").join("sess").join("subagents").join(format!("agent-{id}.jsonl"))
+}
+
+/// S2: a compaction seen only as the boundary in the agent's transcript
+/// (no PreCompact) sends the full Binding once.
+#[test]
+fn a_compaction_seen_only_in_the_transcript_sends_the_binding_once() {
+    let (t, _s, a, mut h) = delta_with("rf1-boundary", true, lane_binding);
+    append(&agent_transcript(&t, "a1"), &side(&boundary_line()));
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("atlas checkpoint"), "{c}");
+    assert!(c.contains("journal:build-7:0001@") && c.contains("journal:build-7:0002@"), "{c}");
+    a.start(&mut h, "a1");
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+}
+
+/// S2: a compaction before the hook process restarted (no PreCompact, and
+/// the new process first sees the agent after it) is still found: its
+/// checkpoint and card are written and the full Binding sent once.
+#[test]
+fn a_compaction_before_a_hook_restart_sends_the_binding_once() {
+    let (t, s, a, h) = delta_with("rf1-boundary-restart", true, lane_binding);
+    append(&agent_transcript(&t, "a1"), &side(&boundary_line()));
+    let mut h = reopen(&s, h, lane_binding);
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("atlas checkpoint"), "{c}");
+    assert!(c.contains("journal:build-7:0001@") && c.contains("journal:build-7:0002@"), "{c}");
+    let mut h = reopen(&s, h, lane_binding);
+    a.start(&mut h, "a1");
+    assert_eq!(a.tool(&mut h, "a1").context, "", "the checkpoint covers it now");
+}
+
+/// N1: a section header goes only with a record line under it.
+#[test]
+fn a_header_goes_only_with_its_lines() {
+    let (_t, s, a, mut h) = delta_with("rf1-headers", false, sectioned_binding);
+    write_lane_record(&s, "journal:build-7:0010", "build-7", "decision");
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("lane build-7 (the brief names it") && c.contains("journal:build-7:0010@"), "{c}");
+    assert!(!c.contains("Scenario: one"), "no header without its lines: {c}");
+    assert!(c.contains("+3 more decisions"), "{c}");
+}
+
+// ---- RESUME-DELTA fix round 2 (re-review of #479)
+
+/// [`lane_binding`] with journal:build-7:0001's line padded past the
+/// 9000-character cap on its own.
+fn huge_binding() -> atlas::hooks::BindingFn {
+    Box::new(|store, _, lane| {
+        let mut out = format!("atlas binding: lane {lane}\n");
+        for h in store.lane(lane)?.into_iter().filter(|h| h.sub != "checkpoint" && h.sub != "launch") {
+            let pad = if h.key.ends_with(":0001") { "x".repeat(12_000) } else { String::new() };
+            out.push_str(&format!("- {}@{}: {} {pad}\n", h.key, &h.sha[..12], h.title));
+        }
+        Ok(out)
+    })
+}
+
+/// N2: a record line longer than the cap's room goes alone, cut, with its
+/// key: it is not owed at every resume for ever, and the next line comes
+/// at the next resume.
+#[test]
+fn a_line_longer_than_the_cap_goes_cut_with_its_key() {
+    let t = Temp::new("rf2-huge");
+    let s = context_settings(t.path(), SubagentContext::Binding);
+    seed(&s);
+    let a = Agents::new(t.path());
+    let mut h = Hooks::open(s.clone()).unwrap();
+    h.set_binding(Some(huge_binding()));
+    a.launch(&mut h, "tA", GADGET);
+    a.agent("a1", Some("tA"), GADGET);
+    let first = a.start(&mut h, "a1").context;
+    assert!(first.contains("journal:build-7:0001@") && first.contains("[cut; recall the key]"), "{first}");
+    assert!(first.contains("+1 more over the size cap: sent at the next resume") && !first.contains("journal:build-7:0002@"), "{first}");
+    assert!(first.chars().count() <= atlas::hooks::SUBAGENT_CONTEXT_CHARS, "{}", first.chars().count());
+    assert_eq!(a.tool(&mut h, "a1").context, "");
+    a.start(&mut h, "a1");
+    let next = a.tool(&mut h, "a1").context;
+    assert!(next.contains("journal:build-7:0002@") && !next.contains("journal:build-7:0001@"), "{next}");
+}
+
+// ---- RESUME-DELTA follow-ups F1-F3 (review of #479)
+
+/// Waits for the log thread's `hook_inject` rows of agent `a1` (at least
+/// `n` with a hash), then dates them far ahead: a log backlog, as a row's
+/// time is when the thread wrote it. Gives up after five seconds.
+fn date_rows_ahead(s: &Settings, n: i64) {
+    date_rows_ahead_within(s, n, std::time::Duration::from_secs(5));
+}
+
+/// [`date_rows_ahead`] with the wall-clock bound as a parameter.
+fn date_rows_ahead_within(s: &Settings, n: i64, within: std::time::Duration) {
+    let conn = atlas::db::Connection::open(&s.index_db).unwrap();
+    let deadline = std::time::Instant::now() + within;
+    let mut have: i64 = 0;
+    while std::time::Instant::now() < deadline {
+        have = conn.query_row("SELECT COUNT(*) FROM hook_inject WHERE agent = 'a1' AND hash IS NOT NULL", [], |r| r.get(0)).unwrap_or(0);
+        if have >= n {
+            conn.execute_batch("UPDATE hook_inject SET time = '2999-01-01T00:00:00Z' WHERE agent = 'a1'").unwrap();
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("no {n} hook_inject rows for a1 within {within:?}; saw {have}");
+}
+
+/// The wait gives up on its deadline when no row is ever written.
+#[test]
+fn date_rows_ahead_gives_up_on_a_deadline() {
+    let t = Temp::new("date-rows-deadline");
+    let s = settings(t.path());
+    let _h = Hooks::open(s.clone()).unwrap();
+    let bound = std::time::Duration::from_millis(200);
+    let start = std::time::Instant::now();
+    let err = std::panic::catch_unwind(|| date_rows_ahead_within(&s, 2, bound)).expect_err("no rows must panic");
+    let took = start.elapsed();
+    let msg = err.downcast_ref::<&str>().map(|m| m.to_string()).or_else(|| err.downcast_ref::<String>().cloned()).unwrap_or_default();
+    assert!(msg.contains("within 200ms") && msg.contains("saw 0"), "{msg} after {took:?}");
+    assert!(took >= bound && took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// F1: a compaction and a Stop with the token log behind (its rows dated
+/// after the checkpoint): the resume still gets the full Binding, once.
+#[test]
+fn a_compaction_before_a_stop_is_not_hidden_by_late_rows() {
+    let (_t, s, a, mut h) = delta_setup("fu-stop", true);
+    date_rows_ahead(&s, 2);
+    h.handle(&HookEvent { agent_id: "a1".into(), trigger: "auto".into(), transcript_path: a.tp(), ..ev("PreCompact") });
+    h.handle(&HookEvent {
+        agent_id: "a1".into(),
+        agent_type: "general-purpose".into(),
+        last_message: "done".into(),
+        transcript_path: a.tp(),
+        ..ev("SubagentStop")
+    });
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("atlas binding: lane build-7"), "the Binding block is hidden: {c}");
+    assert!(c.contains("journal:build-7:0001@") && c.contains("journal:build-7:0002@"), "{c}");
+    a.start(&mut h, "a1");
+    assert!(!a.tool(&mut h, "a1").context.contains("atlas binding"), "a second resend");
+}
+
+/// F2: an agent idle past the window loses its compaction state, a new
+/// start still reads it whole once and gives no second card.
+#[test]
+fn idle_agents_state_is_pruned_past_the_window() {
+    let (_t, _s, a, mut h) = delta_setup("fu-prune", true);
+    for (i, id) in ["b1", "b2"].iter().enumerate() {
+        a.launch(&mut h, &format!("tB{i}"), GADGET);
+        a.agent(id, Some(&format!("tB{i}")), GADGET);
+        a.start(&mut h, id);
+        a.tool(&mut h, id);
+    }
+    assert!(h.agent_state_count() >= 3, "{}", h.agent_state_count());
+    h.set_agent_idle(std::time::Duration::ZERO);
+    // An event of another agent runs the prune: all three are idle.
+    a.agent("c1", None, GADGET);
+    a.tool(&mut h, "c1");
+    assert_eq!(h.agent_state_count(), 1, "only the active agent keeps state");
+}
+
+/// F2: state that still owes something is kept: an idle agent whose card
+/// is owed gets it at its next tool call.
+#[test]
+fn an_idle_agent_that_owes_a_card_keeps_it() {
+    let (_t, _s, a, mut h) = delta_setup("fu-owes", true);
+    h.handle(&HookEvent { agent_id: "a1".into(), trigger: "auto".into(), transcript_path: a.tp(), ..ev("PreCompact") });
+    h.set_agent_idle(std::time::Duration::ZERO);
+    a.agent("c1", None, GADGET);
+    a.tool(&mut h, "c1");
+    h.set_agent_idle(std::time::Duration::from_secs(86_400));
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("atlas checkpoint"), "{c}");
+}
+
+/// F2: a resume after its state was pruned gives no second card for a
+/// compaction it already had.
+#[test]
+fn a_resume_after_pruning_gives_no_duplicate_card() {
+    let (t, _s, a, mut h) = delta_setup("fu-nodup", true);
+    append(&agent_transcript(&t, "a1"), &side(&boundary_line()));
+    a.start(&mut h, "a1");
+    let c = a.tool(&mut h, "a1").context;
+    assert!(c.contains("atlas checkpoint"), "{c}");
+    h.set_agent_idle(std::time::Duration::ZERO);
+    a.agent("c1", None, GADGET);
+    a.tool(&mut h, "c1");
+    h.set_agent_idle(std::time::Duration::from_secs(86_400));
+    a.start(&mut h, "a1");
+    let again = a.tool(&mut h, "a1").context;
+    assert!(!again.contains("atlas checkpoint"), "{again}");
+}
+
+/// [`lane_binding`] with a header and journal:build-7:0001's line padded
+/// so the two overflow the cap's room while the line alone fits it.
+fn fits_alone_binding() -> atlas::hooks::BindingFn {
+    Box::new(|store, _, lane| {
+        let mut out = format!("atlas binding: lane {lane}\n");
+        for h in store.lane(lane)?.into_iter().filter(|h| h.sub != "checkpoint" && h.sub != "launch") {
+            let line = format!("- {}@{}: {} ", h.key, &h.sha[..12], h.title);
+            let pad = if h.key.ends_with(":0001") { "x".repeat(8929 - line.len()) } else { String::new() };
+            out.push_str(&format!("{line}{pad}\n"));
+        }
+        Ok(out)
+    })
+}
+
+/// F3: a record that fits the room alone goes whole, not cut, when the
+/// header took the room.
+#[test]
+fn a_record_that_fits_alone_is_not_cut_for_its_header() {
+    let t = Temp::new("fu-fits");
+    let s = context_settings(t.path(), SubagentContext::Binding);
+    seed(&s);
+    let a = Agents::new(t.path());
+    let mut h = Hooks::open(s.clone()).unwrap();
+    h.set_binding(Some(fits_alone_binding()));
+    a.launch(&mut h, "tA", GADGET);
+    a.agent("a1", Some("tA"), GADGET);
+    let first = a.start(&mut h, "a1").context;
+    assert!(first.contains("journal:build-7:0001@") && !first.contains("[cut; recall the key]"), "{}", &first[..first.len().min(300)]);
+    assert!(
+        first.contains("+1 more over the size cap: sent at the next resume") && !first.contains("journal:build-7:0002@"),
+        "{}",
+        &first[first.len().saturating_sub(200)..]
+    );
+    assert!(first.chars().count() <= atlas::hooks::SUBAGENT_CONTEXT_CHARS, "{}", first.chars().count());
 }

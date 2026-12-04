@@ -1236,6 +1236,7 @@ pub(crate) mod tests {
             max_retries: 2,
             max_wait_s: 3,
             backoff_ms: 100,
+            sync: None,
         }
     }
 

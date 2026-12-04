@@ -39,18 +39,24 @@
 
 pub mod adf;
 pub mod api;
+pub mod brief;
 pub mod digest;
 pub mod http;
 pub mod plan;
 pub mod snapshot;
+pub mod sync;
 pub mod write;
 
+#[cfg(test)]
+mod brief_tests;
 #[cfg(test)]
 mod fix_tests;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]
 mod reads_tests;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod write_tests;
 
@@ -181,6 +187,9 @@ pub struct Settings {
     pub max_wait_s: u64,
     /// The first backoff when no `Retry-After` is given, doubled per try.
     pub backoff_ms: u64,
+    /// `sync`: Jira status follows lane journal events ([`sync`]); `None`
+    /// moves nothing.
+    pub sync: Option<sync::SyncCfg>,
 }
 
 /// True for an environment variable name atlas accepts: upper case
@@ -233,6 +242,7 @@ impl Settings {
                 "confluence_write_token_env",
                 "pat_write_env",
                 "writes",
+                "sync",
                 "timeout_s",
                 "min_interval_ms",
                 "max_retries",
@@ -314,6 +324,7 @@ impl Settings {
                 )),
             }
         };
+        let sync = f.get("sync").map(sync::SyncCfg::from_config).transpose()?;
         let site = site_of("site")?.ok_or("project_tracking.atlassian.site is required")?;
         let confluence_site = site_of("confluence_site")?;
         let num =
@@ -329,6 +340,7 @@ impl Settings {
             max_retries: u32::try_from(num("max_retries", 3)?.min(10)).unwrap_or(3),
             max_wait_s: num("max_wait_s", 60)?.clamp(1, 600),
             backoff_ms: num("backoff_ms", 500)?.clamp(1, 60_000),
+            sync,
         }))
     }
 
@@ -642,6 +654,7 @@ pub const USAGE: &str = "usage: atlas track check
        atlas track create PROJECT --summary S [--type T] [--parent KEY] [--labels a,b] [--sprint ID]
                         [--assignee me|none|ACCOUNT_ID|QUERY] [--body TEXT | --body-file F] [--again] [--apply] [--lane L]
        atlas track transition KEY --to NAME|ID [--apply] [--lane L]
+       atlas track sync --drain
        atlas track edit KEY [--assignee me|none|ACCOUNT_ID|QUERY] [--labels-add a,b] [--labels-remove c]
                         [--sprint ID|none] [--apply] [--lane L]
        atlas track page-update ID (--section HEADING [--append] --body-file F | --body-file F | --append --body-file F)
@@ -657,7 +670,9 @@ request and send nothing without --apply; they need jira_write_token_env,
 confluence_write_token_env or pat_write_env and a writes allow-list, and each
 applied write is journaled. A comment's or a new issue's body takes
 @[ACCOUNT_ID|Name] mentions, **bold**, `code`, bare URLs and `- ` list lines
-on Cloud. Setup: wiki/Project-tracking.md.";
+on Cloud. sync --drain sends the ticket moves lane events queued
+(project_tracking.atlassian.sync); atlas starts it itself. Setup:
+wiki/Project-tracking.md.";
 
 /// What `atlas track` runs with.
 pub struct Ctx<'a> {
@@ -696,6 +711,12 @@ pub fn cli(args: &[String], ctx: &Ctx<'_>) -> std::result::Result<ExitCode, Stri
     match word {
         "comment" | "create" | "transition" | "edit" | "page-update" => write::cli(word, &args[1..], ctx, s),
         "comments" | "attachments" => api::issue_extra_cli(s, ctx, &mut out, word, &args[1..]),
+        "sync" if args.get(1).map(String::as_str) == Some("--drain") && args.len() == 2 => {
+            for l in sync::drain_now(ctx, s) {
+                println!("{l}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         "check" => api::check(s, ctx, &mut out),
         "smoke" => api::smoke(s, ctx, &mut out, &args[1..]),
         "issue" | "jql" | "page" | "cql" => {

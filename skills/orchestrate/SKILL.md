@@ -8,6 +8,13 @@ description: Run a large piece of work as an orchestrator - split it into lanes,
 The main session plans, delegates, verifies and merges. Subagents do the work. atlas holds the state between
 them: lane journals, handoffs and recall. No agent has to carry another agent's context.
 
+## The guided loop
+
+Brief, judge, launch, review at hand-back, merge. Write each builder a `BRIEF_<NAME>.md` with the judge
+header (`atlas brief --ticket KEY --out PATH` drafts one from a ticket), judge it (`note op=judge`) and launch
+with that pick; when a builder hands back a PR, launch a reviewer; merge once a review reads its head. atlas
+nudges each step once a session and never blocks; `orchestrate.guided: false` turns the nudges off.
+
 ## Lanes
 
 - A **lane** is one stream of work with an id, for example `PARSER-2`. Each agent works in exactly one lane, and
@@ -104,6 +111,7 @@ Keep it lean. A brief is a work order, not a copy of the rulebook.
    point and write your handoff; you must hand off by your hard limit. Journal `pr:N head:SHA` when you open
    a PR and again on each push that moves its head. Before ending a turn to wait on a background job of
    your own, journal a `note` whose first line is `waiting: <job> (<your worktree or branch>)`."
+   Tell a subagent to load the `atlas-agent` skill, the subagent part of `atlas`, before its first journal.
 7. **Work lean:** the habits that keep an agent's context for the work. Every turn re-reads the whole
    context, so what an agent reads once it pays for again on each later turn:
    - find before you read: atlas `symbol`, `lookup`, `grep` and `section` first, then read about 150 lines

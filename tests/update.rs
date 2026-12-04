@@ -741,6 +741,27 @@ fn a_live_server_stages_the_new_binary_and_is_told_to_reconnect() {
     // The old session reconnects: its new server records 0.2.0.
     update::note_server(&u.state_dir, "s-old", "0.2.0");
     assert_eq!(update::badge(&u.state_dir, &p, Some("s-old")), None, "cleared by its reconnect");
+    // #191: a session whose server hot swaps keeps the upgrade on its
+    // status line: the staged version while the swap is pending or
+    // retrying, the swapped-to version once live, and the reconnect hint
+    // only when the swap cannot happen.
+    use update::SwapState;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    update::note_server(&u.state_dir, "s-swap", "0.1.0");
+    let swap_badge = |st: SwapState, at: u64| {
+        update::note_swap_session(&u.state_dir, "s-swap", st, "0.2.0", at);
+        update::badge(&u.state_dir, &p, Some("s-swap"))
+    };
+    let b = swap_badge(SwapState::Pending, now).expect("pending");
+    assert!(b.contains("atlas 0.2.0") && b.contains("swapping in") && !b.contains("/mcp"), "{b}");
+    let b = swap_badge(SwapState::Retrying, now).expect("retrying");
+    assert!(b.contains("atlas 0.2.0") && b.contains("retrying") && !b.contains("/mcp"), "{b}");
+    let b = swap_badge(SwapState::Blocked, now).expect("blocked");
+    assert!(b.contains("atlas 0.2.0") && b.contains("/mcp to reconnect"), "{b}");
+    update::note_server(&u.state_dir, "s-swap", "0.2.0");
+    let b = swap_badge(SwapState::Live, now).expect("live");
+    assert!(b.contains("atlas 0.2.0") && b.contains("swapped in") && !b.contains("/mcp"), "{b}");
+    assert_eq!(swap_badge(SwapState::Live, now - 7200), None, "shown for an hour once live");
     drop(running.stdin.take());
     let _ = running.wait();
 }

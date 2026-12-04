@@ -218,12 +218,13 @@ fn a_hit_shows_the_live_ruling_first() {
     assert_eq!(view(&store, R2), vec![(R2.to_string(), vec![])]);
     // Superseded: the successor, tagged, and the old text stays by key.
     mark(&mut store, R1, R3).unwrap();
-    assert_eq!(view(&store, R1), vec![(R3.to_string(), vec![format!("replaces {R1}")])]);
+    let r1_tag = format!("replaces {R1}: \"2026-01-02 Alex: the widget cache is bounded at 64 entries.\"");
+    assert_eq!(view(&store, R1), vec![(R3.to_string(), vec![r1_tag.clone()])]);
     assert!(store.head(R1).unwrap().unwrap().body.contains("64 entries"));
     // A chain ends at the live one, and the tag names the record hit.
     mark(&mut store, R3, R4).unwrap();
     assert_eq!(rules::live_of(&store, R1).unwrap().unwrap().key, R4);
-    assert_eq!(view(&store, R1), vec![(R4.to_string(), vec![format!("replaces {R1}")])]);
+    assert_eq!(view(&store, R1), vec![(R4.to_string(), vec![r1_tag])]);
     // Amended: the later record first, then the record, both kept.
     let mut w = store.writer().unwrap();
     w.link_amends(R2, R6).unwrap();
@@ -426,6 +427,7 @@ fn wired(tag: &str, mode: rules::Mode) -> (Temp, Settings) {
     s.recall.fts_floor = 0.0;
     s.recall.hybrid_fts_floor = 0.0;
     s.recall.rules = mode;
+    s.recall.rules_set = true;
     let mut store = MemoryStore::open(&s.store).unwrap();
     let mut w = store.writer().unwrap();
     import::import(&mut w, &s.exports[0], &tmp.path().join("handbook").join("RULES.md"), "test").unwrap();
@@ -449,7 +451,7 @@ fn with_rules_on_the_hook_gives_headlines_and_says_what_is_replaced() {
     let (_t, s) = wired("rules-hook-on", rules::Mode::Live);
     let c = prompt(&s, ASK);
     let live = c.find("- rules:r00002: 01-04 ").unwrap_or_else(|| panic!("{c}"));
-    assert!(c[live..].lines().next().unwrap().contains("[replaces rules:r00001]"), "{c}");
+    assert!(c[live..].lines().next().unwrap().contains("[replaces rules:r00001: \""), "{c}");
     assert!(!c.contains("- rules:r00001"), "the old text stays one recall away: {c}");
 }
 
@@ -490,6 +492,26 @@ fn query_recall_follows_the_setting() {
     let (t, today) = wired("rules-q-today", rules::Mode::Today);
     let a = query(&today, t.path(), ask());
     assert!(a.contains("rules:r00002") && !a.contains("replaces"), "{a}");
+}
+
+/// Unset, `recall {query}` answers live (the default recall); a `query` with a
+/// `lane` is that query's hits with the lane's records first, not the lane view.
+#[test]
+fn unset_query_recall_is_live_and_a_lane_with_a_query_ranks_first() {
+    let (t, mut s) = wired("rules-q-unset", rules::Mode::Today);
+    s.recall.rules_set = false;
+    assert_eq!(s.recall.query_rules(), rules::Mode::Live);
+    let a = query(&s, t.path(), atlas::json!({"query": "widget cache bound entries"}));
+    assert!(a.contains("rules:r00002") && a.contains("[replaces rules:r00001: \""), "{a}");
+    let a = query(&s, t.path(), atlas::json!({"query": "widget cache bound entries", "lane": "project"}));
+    assert!(a.contains("rules:r00002") && a.contains("[replaces rules:r00001: \"") && !a.contains("no journal or handoff"), "{a}");
+    // Set to false: today's answer.
+    s.recall.rules_set = true;
+    let a = query(&s, t.path(), atlas::json!({"query": "widget cache bound entries"}));
+    assert!(!a.contains("replaces"), "{a}");
+    // And a `query` with a `lane` is the lane's view, as it was: the off switch.
+    let a = query(&s, t.path(), atlas::json!({"query": "widget cache bound entries", "lane": "project"}));
+    assert!(a.contains("no journal or handoff") && !a.contains("replaces"), "{a}");
 }
 
 fn config_with(root: &std::path::Path, rules: &str) -> atlas::config::Config {
@@ -585,7 +607,7 @@ fn a_better_match_does_not_displace_the_live_ruling() {
         let (t, on) = out_matched(&format!("rules-q-disp{n}"), rules::Mode::Live, n);
         let a = query(&on, t.path(), atlas::json!({"query": OUT_MATCHED}));
         assert!(a.starts_with("== rules:r00002 "), "{n} better matches, the live ruling leads: {a}");
-        assert!(a.contains("[replaces rules:r00001]") && a.contains("grows freely"), "{n}: {a}");
+        assert!(a.contains("[replaces rules:r00001: \"") && a.contains("grows freely"), "{n}: {a}");
         assert!(!a.contains("== rules:r00001") && !a.contains("- rules:r00001"), "{n}, the old text stays one recall away: {a}");
         assert!(a.contains("decision:d"), "{n}, nothing is lost for it: {a}");
     }
@@ -603,7 +625,7 @@ fn other_rulings_that_match_better_do_not_displace_it_either() {
     w.commit().unwrap();
     drop(store);
     let a = query(&on, t.path(), atlas::json!({"query": OUT_MATCHED}));
-    assert!(a.starts_with("== rules:r00002 ") && a.contains("[replaces rules:r00001]"), "{a}");
+    assert!(a.starts_with("== rules:r00002 ") && a.contains("[replaces rules:r00001: \""), "{a}");
 }
 
 #[test]
@@ -715,7 +737,7 @@ fn at_the_hook_a_better_match_does_not_displace_the_live_ruling() {
         let (_t, on) = out_matched(&format!("rules-hook-disp{n}"), rules::Mode::Live, n);
         let c = prompt(&on, OUT_MATCHED);
         let live = c.find("- rules:r00002: 01-04 ").unwrap_or_else(|| panic!("{n}: {c}"));
-        assert!(c[live..].lines().next().unwrap().contains("[replaces rules:r00001]"), "{c}");
+        assert!(c[live..].lines().next().unwrap().contains("[replaces rules:r00001: \""), "{c}");
         assert!(c.find("decision:d").is_none_or(|d| live < d), "{n}, it comes first: {c}");
     }
 }

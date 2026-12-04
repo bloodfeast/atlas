@@ -221,6 +221,42 @@ fn judge_task_reads_brief_only_when_something_scores_it() {
 }
 
 #[test]
+fn judge_task_pins_a_brief_writer_without_its_brief() {
+    // #486 follow-up (TASK-JUDGE 0406): a brief writer's brief does not
+    // exist yet, so judge_task pins haiku/high and never reads it.
+    let f = fx("tj2-bw", "");
+    let gone = f.t.path().join("BRIEF_NOT_YET.md").display().to_string().replace('\\', "/");
+    let by_line = format!("Kind: brief writer\nLane: GADGET\nWrite {gone}.");
+    let by_type = format!("Lane: GADGET\nWrite {gone}.");
+    let vaults = common::Fx::new("tj2-bw-srv");
+    let serve = |c: bool, spec: bool| {
+        let mut st = f.s.clone();
+        st.orchestrate.judge.classifier.enabled = c;
+        st.orchestrate.judge.speculative = spec.then(|| ("fable".to_string(), "high".to_string()));
+        let mut s = vaults.server();
+        s.set_memory(st);
+        s
+    };
+    let asks = [
+        json!({"prompt": by_line.as_str(), "format": "json"}),
+        json!({"prompt": by_type.as_str(), "subagent_type": "brief-writer", "format": "json"}),
+        json!({"prompt": by_type.as_str(), "kind": "brief-writer", "format": "json"}),
+    ];
+    for (c, spec) in [(false, false), (true, false), (false, true), (true, true)] {
+        for a in &asks {
+            let j = call(&mut serve(c, spec), "judge_task", a.clone());
+            let at = format!("classifier {c} speculative {spec} {a}: {j}");
+            assert_eq!(j["kind"].as_str(), Some(atlas::judge_enforce::BRIEF_WRITER), "{at}");
+            assert_eq!((j["model"].as_str(), j["effort"].as_str()), (Some("haiku"), Some("high")), "{at}");
+            assert_eq!(j["source"].as_str(), Some(atlas::judge_enforce::PINNED), "{at}");
+            let line = j["line"].as_str().unwrap_or("");
+            assert!(line.contains("haiku/high") && line.contains("journal:TASK-JUDGE:0389"), "{at}");
+            assert!(j.get("brief").is_none() && j.get("classifier").is_none(), "{at}");
+        }
+    }
+}
+
+#[test]
 fn unavailable_line_only_for_launches_the_classifier_should_score() {
     // S4 (hooks.rs classify_launch), advisory, head source with no cache: a
     // launch that is not a builder's and names no brief gets no line; one

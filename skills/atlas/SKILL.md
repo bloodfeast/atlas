@@ -18,7 +18,8 @@ references and callers) are deferred like the write tools: load them by a tool s
 
 1. **Recall before you ask.** Before asking the user something that may have been decided, and before
    starting work in a lane, ask atlas: `recall query=<words>` for rulings and decisions, `recall lane=<id>`
-   for a lane's journal and handoff, `recall key=<key>` for one record whole. The hooks also inject what
+   for a lane's journal and handoff (`query` with `lane` ranks that lane's records first; the hooks add a
+   subagent's own lane), `recall key=<key>` for one record whole. The hooks also inject what
    clears the relevance gate, so read what arrived before calling again.
 2. **Journal as you go.** A decision, a measurement, a commit or an open question goes into your lane with
    `journal` when it happens, not at the end. One entry per fact, the headline on the first line.
@@ -31,7 +32,11 @@ references and callers) are deferred like the write tools: load them by a tool s
    kind's limits. Declare each record the agent needs as a Gherkin tag, the full key every time
    (`@journal:LANE:0012`, pinned `@journal:LANE:0012#a1b2c3d4`), above Feature or above the
    Scenario or Spike it serves: the start lists each by key and title. Not `0012, 0013` after a key,
-   nor `0140 onward`: name the few that bind.
+   nor `0140 onward`: name the few that bind. A `Ticket: PROJ-123` line (in the header, next to `Kind:` and
+   `Lane:`; not in a fence or a quote) links the lane to its Jira issues: with `project_tracking.atlassian.sync`
+   set, atlas moves them on the lane's launch, `pr:` commit, `pr:REF merged` and queue-done entries (a
+   queue-done moves only that item's issues), off the hook and journal path; a lane with no `Ticket:` line moves
+   nothing.
 6. **Write terse.** Journal, handoff and brief text comes back later as recall answers, so every word costs
    again on each read. Style for what you write into atlas and your replies: telegraphic, keys kept. Drop
    filler, preamble and restatement; fragments are fine. Keep every key, number, path, commit, error line and
@@ -56,6 +61,7 @@ indexes and recalls. For setup and checks, see the wiki page Reference configura
   Lane: PARSER-2
   Priority: normal
   Uses: compile, worktree:parser-2
+  Ticket: PROJ-123
   ```
 
   atlas reads these lines from the first 40 lines of a launch prompt. It schedules on declared lines and only
@@ -107,9 +113,11 @@ stays readable. Durable facts that are not lane work (a user's preference, a sta
   subagent past its handoff point is not compacted: atlas blocks its compaction, and it hands off. A subagent
   compacted before that gets its own checkpoint on lane `agent:<id>` and the card on its next tool call.
 - **Work lean to reach the handoff point later.** Find with `symbol`, `lookup`, `grep` or `section` before a
-  Read, then read the lines around the hit; pass `budget_tokens` to `recall` (except on a stored output's
-  h:ID key, which refuses it) and `read_note` unless you need the whole text; journal `pr:N head:SHA` when a PR opens and on each head move, so the orchestrator's card
-  shows it even if its own context compacts. The `orchestrate` skill's brief step "Work lean" lists the rest.
+  Read, then read the lines around the hit (`lookup` and `symbol` are deferred tools: load their schemas with
+  ToolSearch first); pass `budget_tokens` to `recall` (except on a stored output's h:ID key, which refuses it)
+  and `read_note` unless you need the whole text; journal `pr:N head:SHA` when a PR opens and on each head
+  move, so the orchestrator's card shows it even if its own context compacts. The `orchestrate` skill's brief
+  step "Work lean" lists the rest.
 - The main session is told when it passes its compact point to ask the user for `/compact`, and to
   recommend `/clear` instead when the last compaction left the session at `compact.clear_floor` or more.
   `atlas settings auto-compact` makes Claude Code's own automatic compaction fire at atlas's hard limit.

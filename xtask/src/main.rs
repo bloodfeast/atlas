@@ -154,7 +154,7 @@ const USAGE: &str = "usage: cargo xtask calibrate-baseline --config CONFIG --tra
        cargo xtask digest-eval --cases FILE [--rows] [--show ID ...] [--gate ROWS]
        cargo xtask report-eval --cases FILE [--rows] [--show ID ...] [--gate ROWS] [--budget BYTES]
        cargo xtask lanes-eval --corpus DIR [--rows] [--bar] [--gate ROWS]
-       cargo xtask lane-cache-eval --store FILE --lanes L,L --out DIR [--write] [--rules today|live|off] [--arm a|b[-PART]|c|d|d-scope|e|h0|hL|hLT|hSLT|bind-hSLT|expected-only --url URL [--tag T] [--limit N] [--config FILE]] [--backfill [--backfill-live]] [--score] [--cost]
+       cargo xtask lane-cache-eval --store FILE --lanes L,L --out DIR [--write] [--rules today|live|off] [--arm a|b[-PART]|c|d|d-scope|e|h0|hL|hLT|hSLT|bind-hSLT|product|bind-product|product-nolane|bind-product-nolane|expected-only --url URL [--tag T] [--limit N] [--config FILE]] [--backfill [--backfill-live]] [--score] [--cost]
        cargo xtask clipped --store FILE
        cargo xtask restore-clipped --store FILE --from JSON
        cargo xtask resume-eval --store FILE --transcript PATH --now TIME --questions FILE [--source clear|startup] [--max-tokens N] [--rows]

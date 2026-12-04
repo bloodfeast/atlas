@@ -74,8 +74,8 @@ pub struct Injection {
 pub fn log_injection(conn: &Connection, hook: &str, session: &str, agent: &str, transcript: &str, k: &crate::hooks::Injected, read: usize) -> Result<()> {
     let time = crate::store::utc(SystemTime::now());
     crate::store::guarded(conn, || {
-        conn.prepare_cached("INSERT INTO hook_inject(time, session, agent, transcript, hook, key, fts, cos, bytes, read) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?
-            .execute(params![time, session, agent, transcript, hook, k.key, k.fts, k.cos.map(f64::from), (k.bytes + k.frame) as i64, read as i64])?;
+        conn.prepare_cached("INSERT INTO hook_inject(time, session, agent, transcript, hook, key, fts, cos, bytes, read, hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?
+            .execute(params![time, session, agent, transcript, hook, k.key, k.fts, k.cos.map(f64::from), (k.bytes + k.frame) as i64, read as i64, k.hash])?;
         Ok(())
     })
 }
@@ -142,6 +142,27 @@ pub fn injected(db: &Path, session: &str, agent: &str) -> (HashSet<String>, usiz
             }
         }
         Ok((keys, bytes))
+    };
+    read().unwrap_or_default()
+}
+
+/// Each Binding record subagent `agent` was sent, from `hook_inject`: the
+/// newest row's time and the hash it was sent at (rows with no hash, as
+/// written before RESUME-DELTA or by recall, left out). What a resume has
+/// already been sent. Read only and fail open: empty on any error, so
+/// everything is sent again.
+pub fn injected_hashes(db: &Path, agent: &str) -> HashMap<String, (String, String)> {
+    if agent.is_empty() {
+        return HashMap::new();
+    }
+    let read = || -> crate::db::Result<HashMap<String, (String, String)>> {
+        let conn =
+            Connection::open_with_flags(db, crate::db::OpenFlags::SQLITE_OPEN_READ_ONLY | crate::db::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let mut st = conn.prepare("SELECT key, time, hash FROM hook_inject WHERE agent = ?1 AND hash IS NOT NULL ORDER BY id")?;
+        let rows = st.query_map([agent], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?;
+        // Oldest first: the newest row of a key is the one kept.
+        rows.collect()
     };
     read().unwrap_or_default()
 }

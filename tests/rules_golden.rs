@@ -1,5 +1,7 @@
-//! With `memory.rules` unset, query recall and the prompt hook answer as the
-//! release before the feature did. `golden/rules_unset.txt` was written by that
+//! With `memory.rules` false (the off switch of the default live query recall;
+//! unset leaves the hook and the sync as they were, and query recall live),
+//! query recall and the prompt hook answer as the release before the feature
+//! did. `golden/rules_unset.txt` was written by that
 //! release's binary (7d0b920), not by this one, so this compares against main
 //! and does not pin the build to itself. To write it again from a named binary:
 //!
@@ -63,7 +65,7 @@ fn config(root: &Path) -> PathBuf {
         r#"{"db": "state/index.sqlite", "watch": false,
   "vaults": [{"name": "notes", "path": "vault"}],
   "sources": [{"name": "rules", "root": "handbook", "include": ["*.md"]}, {"name": "memory", "root": "memory", "include": ["*.md"]}],
-  "memory": {"store": "state/memory.sqlite", "export_dir": "out", "snapshot_hours": 100000,
+  "memory": {"rules": false, "store": "state/memory.sqlite", "export_dir": "out", "snapshot_hours": 100000,
     "exports": [{"name": "memory", "shape": "memory", "path": "memory", "index": "MEMORY.md"}, {"name": "rules", "shape": "items", "path": "RULES.md"}]}}
 "#,
     );
@@ -164,7 +166,7 @@ fn golden_path() -> PathBuf {
 }
 
 #[test]
-fn unset_answers_as_the_release_before_the_feature_did() {
+fn false_answers_as_the_release_before_the_feature_did() {
     let t = Temp::new("rules-golden");
     let root = t.path();
     write(&root.join("handbook").join("RULES.md"), RULES);

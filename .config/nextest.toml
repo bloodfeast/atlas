@@ -24,3 +24,11 @@ threads-required = 'num-test-threads'
 [[profile.default.overrides]]
 filter = 'binary(pr_digest)'
 slow-timeout = { period = '60s', terminate-after = 3 }
+
+# hot_swap's tests drive real child servers through a handover; two waited
+# on a child that a loaded Linux run never let reach its handshake, and held
+# the gate's slot for hours (#492). The longest takes about 15 s: past 3
+# minutes a test fails, naming itself.
+[[profile.default.overrides]]
+filter = 'binary(hot_swap)'
+slow-timeout = { period = '60s', terminate-after = 3 }

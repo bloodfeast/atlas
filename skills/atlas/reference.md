@@ -162,6 +162,7 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `orchestrate.disk_full_minutes`
 - `orchestrate.enabled`
 - `orchestrate.fresh`
+- `orchestrate.guided`
 - `orchestrate.judge`
 - `orchestrate.judge.cells`
 - `orchestrate.judge.classifier`
@@ -256,6 +257,10 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `profiles.by_client`
 - `project_tracking`
 - `project_tracking.atlassian`
+- `project_tracking.atlassian.sync.done`
+- `project_tracking.atlassian.sync.dry_run`
+- `project_tracking.atlassian.sync.in_progress`
+- `project_tracking.atlassian.sync.in_review`
 - `project_tracking.atlassian.writes.confluence`
 - `project_tracking.atlassian.writes.jira`
 - `project_tracking.atlassian.writes.journal_lane`
@@ -515,7 +520,7 @@ Vaults and sources: root, files, sections.
 The task judge's model and effort pick for an agent launch prompt, scored from the brief file it names, as a Judge line to paste (orchestrate.judge).
 
 - `prompt` string, required: The launch prompt.
-- `kind` string (reviewer, builder, research, other)
+- `kind` string (reviewer, builder, research, other, brief-writer)
 - `subagent_type` string
 - `isolation` string: The launch's isolation, e.g. worktree (a worktree agent is a builder).
 - `description` string: The launch's description (accepted, not read: a description is never read as a kind).
@@ -844,7 +849,7 @@ Store a memory, rule or decision (new key: create; existing key: new version, ne
 
 #### recall
 
-Memory records by key (history: true for versions), by query (best whole, the rest as pointers), or a lane's journal (lane). Key h:ID reads a stored output (a digest's handle): its first page, or one selector; key h: lists the newest.
+Memory records by key (history: true for versions), by query (best whole, the rest as pointers), or a lane's journal (lane). A query with a lane ranks that lane's records first (your own lane: pass it). Key h:ID reads a stored output (a digest's handle): its first page, or one selector; key h: lists the newest.
 
 - `key` string: A record key, or h:ID (a stored output), or h: (list them).
 - `query` string

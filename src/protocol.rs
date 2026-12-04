@@ -5,14 +5,73 @@
 
 use std::io::{self, BufRead, Read, Write};
 
-use crate::json::{Map, Value};
 use crate::json;
+use crate::json::{Map, Value};
 
 use crate::tools::{self, Server};
 
 /// The protocol version this server speaks natively.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Tests: the tool that answers with the serving process's id.
+#[cfg(feature = "test-seams")]
+pub const TEST_PID_TOOL: &str = "atlas-test-pid";
+
+/// Tests: a hook tool name the worker works for [`TEST_SLOW_HOOK_MS`].
+#[cfg(feature = "test-seams")]
+pub const TEST_SLOW_HOOK: &str = "atlas-test-slow-hook";
+
+/// Tests: a hook tool name the worker answers with its process's id.
+#[cfg(feature = "test-seams")]
+pub const TEST_PID_HOOK: &str = "atlas-test-pid-hook";
+
+/// Tests: a client notification (`params.to`) that asks this server's hot
+/// swap for release `to`, as the live check does when it stages one.
+#[cfg(feature = "test-seams")]
+pub const TEST_WANT_SWAP: &str = "atlas-test/want-swap";
+
+/// Tests: a hook socket path (`<dir>/<pid>.sock`); `initialize` sends it one
+/// event (the test's signal that the handshake started; a local socket or
+/// pipe, never a network one) and waits for its answer, up to
+/// [`TEST_INIT_STALL_MS`] (a handover's handshake that stalls). The answer
+/// [`TEST_INIT_EXIT`] ends the process (a child that dies in its handshake);
+/// any other answer, or none, lets `initialize` answer.
+#[cfg(feature = "test-seams")]
+pub const TEST_INIT_STALL_ENV: &str = "ATLAS_TEST_INIT_STALL";
+
+/// Tests: the most a stalled `initialize` waits for the test's answer.
+#[cfg(feature = "test-seams")]
+pub const TEST_INIT_STALL_MS: u64 = 60_000;
+
+/// Tests: the answer to the stall's start event that ends the process.
+#[cfg(feature = "test-seams")]
+pub const TEST_INIT_EXIT: &str = "exit";
+
+/// Tests: how long a [`TEST_SLOW_HOOK`] hook takes.
+#[cfg(feature = "test-seams")]
+pub const TEST_SLOW_HOOK_MS: u64 = 800;
+
+/// Tests: the tags of the slow test calls and hooks that started.
+#[cfg(feature = "test-seams")]
+static TEST_STARTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "test-seams")]
+static TEST_STARTED_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(feature = "test-seams")]
+fn test_started(tag: Option<&str>) {
+    let Some(tag) = tag else { return };
+    TEST_STARTED.lock().unwrap_or_else(|p| p.into_inner()).push(tag.to_string());
+    TEST_STARTED_CV.notify_all();
+}
+
+/// Tests: waits until the test call or hook tagged `tag` (its `tag`
+/// argument) has started in this process.
+#[cfg(feature = "test-seams")]
+pub fn test_wait_started(tag: &str) {
+    let g = TEST_STARTED.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = TEST_STARTED_CV.wait_while(g, |t| !t.iter().any(|s| s == tag)).unwrap_or_else(|p| p.into_inner());
+}
 
 /// The longest message accepted, in bytes (4 MiB).
 pub const MAX_MESSAGE: u64 = 4 << 20;
@@ -63,12 +122,33 @@ pub fn handle(server: &mut Server, msg: &Value) -> Option<Value> {
     let method = method.as_str();
     match method {
         "initialize" => {
+            #[cfg(feature = "test-seams")]
+            if let Ok(a) = std::env::var(TEST_INIT_STALL_ENV) {
+                let start = br#"{"hook_event_name":"UserPromptSubmit","prompt":"init"}"#;
+                let told = crate::hook_socket::ask(std::path::Path::new(&a), start, std::time::Duration::from_millis(TEST_INIT_STALL_MS));
+                if told == Some(crate::hook_socket::Route::Answered(TEST_INIT_EXIT.into())) {
+                    std::process::exit(1);
+                }
+            }
             // The profile is picked here, before tools/list (see [`crate::profile`]).
             server.initialized(params.pointer("/clientInfo/name").and_then(Value::as_str));
             let profile = server.profile().profile;
             Some(initialize(id, &params, server.profile_instructions(), profile))
         }
         "tools/list" => Some(ok(id, json!({ "tools": server.tool_list() }))),
+        // Tests: a call answered with this process's id after `ms`, or the
+        // process ended with code `exit` instead.
+        #[cfg(feature = "test-seams")]
+        "tools/call" if params.get("name").and_then(Value::as_str) == Some(TEST_PID_TOOL) => {
+            let ms = params.pointer("/arguments/ms").and_then(Value::as_u64).unwrap_or(0);
+            test_started(params.pointer("/arguments/tag").and_then(Value::as_str));
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            // A crash with this call in flight: the process ends unanswered.
+            if let Some(code) = params.pointer("/arguments/exit").and_then(Value::as_u64) {
+                std::process::exit(code as i32);
+            }
+            Some(ok(id, content(std::process::id().to_string(), false)))
+        }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(error(id, -32602, "tools/call needs params.name"));
@@ -121,8 +201,7 @@ fn request(msg: &Value) -> std::result::Result<(Value, String, Value), Option<Va
 /// The `initialize` result, with `instructions` (vault folder and source
 /// names from the file system, so scrubbed).
 fn initialize(id: Value, params: &Value, instructions: String, profile: crate::profile::Profile) -> Value {
-    let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
-    let version = if SUPPORTED.contains(&asked) { asked } else { PROTOCOL_VERSION };
+    let version = negotiated(params);
     ok(
         id,
         json!({
@@ -132,6 +211,36 @@ fn initialize(id: Value, params: &Value, instructions: String, profile: crate::p
             "instructions": crate::hidden::scrub(&instructions).into_owned()
         }),
     )
+}
+
+/// The protocol version an `initialize` with `params` is answered with.
+fn negotiated(params: &Value) -> &'static str {
+    let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
+    SUPPORTED.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSION)
+}
+
+/// A count threads wait on: messages the main loop has not finished, or
+/// barriers the hook worker reached (a hot swap's drain, #191).
+#[derive(Default)]
+struct Gauge {
+    n: std::sync::Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+impl Gauge {
+    fn add(&self, up: bool) {
+        let mut g = self.n.lock().unwrap_or_else(|p| p.into_inner());
+        *g = if up { *g + 1 } else { g.saturating_sub(1) };
+        self.cv.notify_all();
+    }
+
+    /// Waits until `done` holds of the count, at most until `until`.
+    fn wait(&self, done: impl Fn(u64) -> bool, until: std::time::Instant) -> bool {
+        let g = self.n.lock().unwrap_or_else(|p| p.into_inner());
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let (g, _) = self.cv.wait_timeout_while(g, left, |n| !done(*n)).unwrap_or_else(|p| p.into_inner());
+        done(*g)
+    }
 }
 
 /// The answers that need no tool server: ping, the tool list, the help
@@ -147,7 +256,9 @@ fn plain(id: Value, method: &str, params: &Value) -> Value {
         ),
         "resources/templates/list" => ok(id, json!({"resourceTemplates": []})),
         "resources/read" => match params.get("uri").and_then(Value::as_str) {
-            Some(tools::HELP_URI) => ok(id, json!({"contents": [{"uri": tools::HELP_URI, "mimeType": "text/markdown", "text": tools::help()}]})),
+            Some(tools::HELP_URI) => {
+                ok(id, json!({"contents": [{"uri": tools::HELP_URI, "mimeType": "text/markdown", "text": tools::help()}]}))
+            }
             Some(u) => error(id, -32002, &crate::hidden::scrub(&format!("resource not found: {u}"))),
             None => error(id, -32602, "resources/read needs params.uri"),
         },
@@ -212,6 +323,8 @@ pub fn serve_refused(refusal: &crate::Error, mut input: impl BufRead, mut output
 ///
 /// An I/O error reading `input` or writing `output`.
 pub fn serve(server: &mut Server, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    // The project tracking sender runs on a thread of this server.
+    crate::trackers::sync::set_served();
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -325,7 +438,10 @@ fn refused_hook(msg: &Value, hidden: &std::sync::atomic::AtomicBool) -> bool {
 /// The tool call's id Claude Code names in a request's `_meta` (a key
 /// ending in `toolUseId`).
 fn meta_use_id(params: &Value) -> Option<&str> {
-    params.get("_meta").and_then(|m| m.as_object()).and_then(|m| m.iter().find(|(k, _)| k.ends_with("toolUseId")).and_then(|(_, v)| v.as_str()))
+    params
+        .get("_meta")
+        .and_then(|m| m.as_object())
+        .and_then(|m| m.iter().find(|(k, _)| k.ends_with("toolUseId")).and_then(|(_, v)| v.as_str()))
 }
 
 /// Serves until `input` closes, answering `hook` calls on their own worker
@@ -374,8 +490,41 @@ pub fn serve_with_hooks_every(
     every: std::time::Duration,
     socket: Option<std::path::PathBuf>,
 ) -> io::Result<()> {
+    serve_with_hooks_swap(server, hooks, index, input, output, every, socket, None)
+}
+
+/// [`serve_with_hooks_every`] that hands the session to a staged release
+/// when `swap` asks for one (#191, [`crate::hot_swap`]). After a committed
+/// handover it returns `Ok` with the relay in `swap`
+/// ([`crate::hot_swap::Swap::take_relay`]); the caller drops `server` and
+/// waits on the relay.
+///
+/// # Errors
+///
+/// As [`serve_with_hooks`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_hooks_swap(
+    server: &mut Server,
+    hooks: Option<crate::memory::settings::Settings>,
+    index: Option<crate::hooks::StoreOpener>,
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+    every: std::time::Duration,
+    socket: Option<std::path::PathBuf>,
+    swap: Option<crate::hot_swap::Swap>,
+) -> io::Result<()> {
     use crate::hook_socket::{Job, Reply};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
+    // A hot swap's drain (#191): messages sent to the main loop and not yet
+    // finished, and the worker's barriers (a `None` it took), against the
+    // `None`s sent to it.
+    let inflight = Arc::new(Gauge::default());
+    let acks = Arc::new(Gauge::default());
+    let nones = Arc::new(AtomicU64::new(0));
+    // The project tracking sender runs on a thread of this server.
+    crate::trackers::sync::set_served();
     let out = Arc::new(Mutex::new(output));
     let (main_tx, main_rx) = mpsc::channel::<(Incoming, u64)>();
     // Each hook's answer is due by its budget from when it was read: the
@@ -396,6 +545,7 @@ pub fn serve_with_hooks_every(
             // on that hook).
             let (tx, rx) = mpsc::channel::<Option<Job>>();
             let o = out.clone();
+            let acked = acks.clone();
             let pending = watch.as_ref().map(|w| w.pending.clone());
             // A larger stack than the 2 MiB default, as a backstop: a hook
             // runs much of atlas on this thread, and an overflow aborts the
@@ -414,7 +564,9 @@ pub fn serve_with_hooks_every(
                 // The re-index thread of a hook state a panic dropped, for the
                 // reopened one (#439 follow-up).
                 let mut kept: Option<crate::reindex::Reindexer> = None;
-                let mut open = |hooks: &mut Option<crate::hooks::Hooks>, failed: &mut Option<crate::Error>, kept: &mut Option<crate::reindex::Reindexer>| {
+                let mut open = |hooks: &mut Option<crate::hooks::Hooks>,
+                                failed: &mut Option<crate::Error>,
+                                kept: &mut Option<crate::reindex::Reindexer>| {
                     if hooks.is_none() {
                         let t_open = std::time::Instant::now();
                         match crate::hooks::Hooks::open(settings.clone()) {
@@ -489,7 +641,11 @@ pub fn serve_with_hooks_every(
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     open(&mut hooks, &mut failed, &mut kept);
-                    let Some(Job { args, arrived, reply }) = msg else { continue };
+                    let Some(Job { args, arrived, reply }) = msg else {
+                        // Every hook queued before it is finished.
+                        acked.add(true);
+                        continue;
+                    };
                     let ev = crate::hooks::HookEvent::from_value(&args);
                     // A tool call the watchdog answered while it waited in the
                     // queue is not worked (#416): its answer is out, and the
@@ -510,6 +666,11 @@ pub fn serve_with_hooks_every(
                     if !stale && ev.tool_name == tests::SLOW_TOOL {
                         std::thread::sleep(tests::SLOW);
                     }
+                    #[cfg(feature = "test-seams")]
+                    if !stale && ev.tool_name == TEST_SLOW_HOOK {
+                        test_started(ev.tool_input.get("tag").and_then(Value::as_str));
+                        std::thread::sleep(std::time::Duration::from_millis(TEST_SLOW_HOOK_MS));
+                    }
                     // A panic in hook code (#253) answers empty and drops the
                     // hook state; `open` reopens it on the next message.
                     let (text, panicked) = match (hooks.as_mut(), &failed) {
@@ -518,6 +679,8 @@ pub fn serve_with_hooks_every(
                         (None, Some(e)) => (notice.answer(e, &ev), false),
                         (None, None) => (String::new(), false),
                     };
+                    #[cfg(feature = "test-seams")]
+                    let text = if ev.tool_name == TEST_PID_HOOK { std::process::id().to_string() } else { text };
                     if panicked {
                         reset(&mut hooks, &mut kept);
                     }
@@ -563,7 +726,9 @@ pub fn serve_with_hooks_every(
                     if let Some(h) = hooks.as_ref().filter(|_| !ev.tool_use) {
                         use crate::hook_gate::Outcome;
                         let outcome = match won {
-                            true if text.contains("\"permissionDecision\":\"deny\"") || text.contains("\"decision\":\"block\"") => Outcome::Deny,
+                            true if text.contains("\"permissionDecision\":\"deny\"") || text.contains("\"decision\":\"block\"") => {
+                                Outcome::Deny
+                            }
                             true => Outcome::Pass,
                             false if admitted_late => Outcome::OverrunOpen,
                             false if crate::hooks::overrun_denies(&ev) => Outcome::OverrunDeny,
@@ -598,7 +763,11 @@ pub fn serve_with_hooks_every(
                     }
                     if crate::hook_budget::timings_on() {
                         let after_ms = (t_refresh - t_after).as_secs_f64() * 1e3;
-                        eprintln!("atlas hook timings after {}: after={after_ms:.1} refresh={:.1}", ev.event, crate::hook_budget::ms_since(t_refresh));
+                        eprintln!(
+                            "atlas hook timings after {}: after={after_ms:.1} refresh={:.1}",
+                            ev.event,
+                            crate::hook_budget::ms_since(t_refresh)
+                        );
                     }
                 }
             })?;
@@ -611,7 +780,8 @@ pub fn serve_with_hooks_every(
     // atlas processes of this session's Claude Code only.
     let peer = crate::server_check::peer_policy();
     let listener = match (&socket, &hook_tx) {
-        (Some(path), Some(tx)) => match crate::hook_socket::listen(path, tx.clone(), server.announcer(), budget, WATCH_GRACE, peer.clone()) {
+        (Some(path), Some(tx)) => match crate::hook_socket::listen(path, tx.clone(), server.announcer(), budget, WATCH_GRACE, peer.clone())
+        {
             Ok(l) => Some(l),
             Err(e) => {
                 eprintln!("atlas hook socket {}: {e}", path.display());
@@ -629,9 +799,24 @@ pub fn serve_with_hooks_every(
     // A model's call of `hook` where the profile hides it goes to the main
     // thread, which refuses it; only a real hook reaches the worker.
     let hook_hidden = server.hook_hidden();
+    let (inflight_r, acks_r, nones_r, out_r) = (inflight.clone(), acks.clone(), nones.clone(), out.clone());
+    // A child a hot swap started (#191) marks itself and listens for hooks
+    // only at the commit point, when its relay says so (review M1 of #492):
+    // until then a hook goes to the server that may still serve on.
+    let handed = crate::hot_swap::handed_over();
+    let late: Arc<Mutex<Option<crate::hook_socket::Listener>>> = Arc::new(Mutex::new(None));
+    let (late_r, peer_r) = (late.clone(), peer.clone());
+    if let Some(s) = swap.as_ref().filter(|s| s.is_relayed()) {
+        let o = out.clone();
+        s.set_upstream(Box::new(move |v: &Value| {
+            let mut w = o.lock().map_err(|_| io::Error::other("output lock poisoned"))?;
+            write_line(&mut *w, v)
+        }));
+    }
     let reader = std::thread::Builder::new().name("atlas-reader".into()).spawn(move || -> io::Result<()> {
         let mut input = input;
         let mut buf = Vec::new();
+        let mut hs = crate::hot_swap::Handshake::default();
         loop {
             match read_incoming(&mut input, &mut buf).map_err(|e| on("stdin read", e))? {
                 Incoming::Eof => {
@@ -640,6 +825,110 @@ pub fn serve_with_hooks_every(
                     return Ok(());
                 }
                 Incoming::Message(m) => {
+                    let method = m.get("method").and_then(Value::as_str);
+                    match method {
+                        Some("initialize") => {
+                            hs.version = negotiated(m.get("params").unwrap_or(&Value::Null)).to_string();
+                            hs.init = Some(m.clone());
+                        }
+                        Some("notifications/initialized") => hs.initialized = true,
+                        _ => {}
+                    }
+                    #[cfg(feature = "test-seams")]
+                    if method == Some(TEST_WANT_SWAP) {
+                        if let (Some(s), Some(to)) = (&swap, m.pointer("/params/to").and_then(Value::as_str)) {
+                            s.request(to);
+                        }
+                        continue;
+                    }
+                    // The relay's control lines, in a child a handover
+                    // started: never routed.
+                    if handed && method.is_some_and(|x| x.starts_with(crate::hot_swap::CTL_PREFIX)) {
+                        match method {
+                            Some(crate::hot_swap::CTL_COMMIT) => {
+                                let marker = crate::server_check::mark();
+                                eprintln!("atlas live marker: {marker}");
+                                let mut paths = Vec::new();
+                                if !marker.starts_with("off:") {
+                                    paths.push(marker);
+                                }
+                                if let (Some(path), Some(tx)) = (crate::server_check::own_socket(), &hook_tx) {
+                                    match crate::hook_socket::listen(
+                                        &path,
+                                        tx.clone(),
+                                        announcer.clone(),
+                                        budget,
+                                        WATCH_GRACE,
+                                        peer_r.clone(),
+                                    ) {
+                                        Ok(l) => *late_r.lock().unwrap_or_else(|p| p.into_inner()) = Some(l),
+                                        Err(e) => eprintln!("atlas hook socket {}: {e}", path.display()),
+                                    }
+                                    paths.push(path.display().to_string());
+                                }
+                                let marked = json!({"jsonrpc": "2.0", "method": crate::hot_swap::CTL_MARKED, "params": {"paths": paths}});
+                                if let Ok(mut w) = out_r.lock() {
+                                    let _ = write_line(&mut *w, &marked);
+                                }
+                                crate::update::note_swap(crate::update::SwapState::Live, crate::update::version());
+                            }
+                            Some(crate::hot_swap::CTL_STATE) => {
+                                if let Some(s) = &swap {
+                                    s.relay_said(&m);
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    // A hot swap, at this boundary (#191): `m` is read and
+                    // not routed, what follows it is in `input`. Not inside
+                    // the handshake (the replay sends `initialized` itself).
+                    let due = swap
+                        .as_ref()
+                        .filter(|_| hs.init.is_some() && !matches!(method, Some("initialize" | "notifications/initialized")))
+                        .and_then(|s| s.due().map(|to| (s, to)));
+                    if let Some((sw, to)) = due {
+                        // Idle at a glance, or "not yet" (Q1 "Keep old,
+                        // retry", review M2): a call or hook in flight is not
+                        // waited for, so client traffic never stalls here.
+                        let idle = || {
+                            let until = std::time::Instant::now() + sw.glance();
+                            // The main loop finished every message and
+                            // wrote its response.
+                            if !inflight_r.wait(|n| n == 0, until) {
+                                return false;
+                            }
+                            // The worker finished every hook queued before
+                            // this barrier, its after phase too.
+                            match &hook_tx {
+                                Some(tx) => {
+                                    let n = nones_r.fetch_add(1, Ordering::AcqRel) + 1;
+                                    tx.send(None).is_err() || acks_r.wait(|a| a >= n, until)
+                                }
+                                None => true,
+                            }
+                        };
+                        let o = out_r.clone();
+                        let sinks: crate::hot_swap::Sinks = Arc::new(move || -> crate::hot_swap::Sink {
+                            let o = o.clone();
+                            Box::new(move |l: &[u8]| {
+                                let mut w = o.lock().map_err(|_| io::Error::other("output lock poisoned"))?;
+                                w.write_all(l)?;
+                                w.flush()
+                            })
+                        });
+                        match crate::hot_swap::handover(sw, &to, &hs, &buf, input, idle, sinks) {
+                            // The relay serves on; this server's serving ends.
+                            Ok(()) => return Ok(()),
+                            Err((back, step)) => {
+                                input = back;
+                                if let Some(step) = step {
+                                    sw.failed(&to, step);
+                                }
+                            }
+                        }
+                    }
                     let routed = hook_call(&m).filter(|_| !refused_hook(&m, &hook_hidden));
                     if let (Some(tx), Some(call)) = (&hook_tx, routed) {
                         let args = call.1.clone();
@@ -661,11 +950,13 @@ pub fn serve_with_hooks_every(
                             Watchdog::claim(p, &id);
                         }
                     }
+                    inflight_r.add(true);
                     if main_tx.send((Incoming::Message(m), announcer.mark())).is_err() {
                         return Ok(());
                     }
                 }
                 r @ Incoming::Reply(_) => {
+                    inflight_r.add(true);
                     if main_tx.send((r, announcer.mark())).is_err() {
                         return Ok(());
                     }
@@ -691,10 +982,12 @@ pub fn serve_with_hooks_every(
             }
             drop(w);
             if let Some(tx) = &warm_tx {
+                nones.fetch_add(1, Ordering::AcqRel);
                 let _ = tx.send(None);
             }
             warm_tx = None;
         }
+        inflight.add(false);
     }
     server.set_horizon(None);
     // On an error the reader may be blocked on input; it ends with the process.
@@ -703,6 +996,7 @@ pub fn serve_with_hooks_every(
     let read = reader.join().unwrap_or_else(|_| Err(io::Error::other("reader thread panicked")));
     // Its queue is taken first, so the worker's ends.
     drop(listener);
+    drop(late.lock().unwrap_or_else(|p| p.into_inner()).take());
     if let Some(w) = hook_worker {
         let _ = w.join();
     }
@@ -1064,8 +1358,16 @@ mod tests {
             *g.lock().unwrap() = vec![first, second, third];
         };
         let input = io::BufReader::new(OnRead(Some(Box::new(step))));
-        serve_with_hooks_every(&mut server, Some(settings), None, input, Shared::default(), crate::restart::REFRESH_EVERY, Some(sock.clone()))
-            .unwrap();
+        serve_with_hooks_every(
+            &mut server,
+            Some(settings),
+            None,
+            input,
+            Shared::default(),
+            crate::restart::REFRESH_EVERY,
+            Some(sock.clone()),
+        )
+        .unwrap();
         let got = got.lock().unwrap().clone();
         let [first, second, third] = got.as_slice() else { panic!("{got:?}") };
         assert!(!first.contains("deny") && first.contains("every cap counted is under its limit"), "{first}");
@@ -1076,7 +1378,86 @@ mod tests {
         assert!(third.contains("\"permissionDecision\":\"deny\"") && !third.contains(crate::hooks::GATE_OVERRUN), "{third}");
         assert!(!sock.exists(), "the stopped server left its socket");
         // Nor does a pipe (Windows) take a connection once it stopped.
-        assert!(crate::hook_socket::ask(&sock, b"{}", std::time::Duration::from_millis(500)).is_none(), "the stopped server still takes connections");
+        assert!(
+            crate::hook_socket::ask(&sock, b"{}", std::time::Duration::from_millis(500)).is_none(),
+            "the stopped server still takes connections"
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1b of #479: a subagent start whose answer the socket gave up on (the
+    /// worker held past its budget) delivered no Binding lines, so none is
+    /// noted as sent: its resume's first tool call is given them.
+    #[test]
+    fn a_lost_start_answer_owes_its_binding_lines_again() {
+        if !crate::hook_budget::enforced() {
+            return;
+        }
+        let (dir, mut server, mut settings) = served("hook-lost-binding");
+        settings.hook_budget = std::time::Duration::from_millis(1_000);
+        settings.snapshot_secs = 0;
+        settings.recall.subagent_context = crate::memory::settings::SubagentContext::Binding;
+        {
+            let mut store = crate::memory::MemoryStore::open(&settings.store).unwrap();
+            let mut w = store.writer().unwrap();
+            for (key, title) in [("journal:build-7:0001", "Exports write temp files"), ("journal:build-7:0002", "Renames go last")] {
+                let d = crate::memory::Draft {
+                    title: title.into(),
+                    reason: "lost answer test".into(),
+                    author: "t".into(),
+                    client: "t".into(),
+                    ..Default::default()
+                };
+                w.create(key, "journal", "decision", "build-7", &d, None).unwrap();
+            }
+            drop(w.commit());
+        }
+        let transcript = dir.join("proj").join("sess.jsonl");
+        let agents = dir.join("proj").join("sess").join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(&transcript, "").unwrap();
+        let brief = "Lane: build-7\nContinue the gadget exporter.";
+        let meta = crate::json!({"agentType": "general-purpose", "toolUseId": "tA"});
+        std::fs::write(agents.join("agent-a1.meta.json"), meta.to_string()).unwrap();
+        let first = crate::json!({"type": "user", "message": {"role": "user", "content": brief}});
+        std::fs::write(agents.join("agent-a1.jsonl"), format!("{first}\n")).unwrap();
+        let tp = transcript.to_string_lossy().into_owned();
+        let (t1, t2, t3) = (tp.clone(), tp.clone(), tp);
+        let launch = move || {
+            let input = crate::json!({"description": "d", "subagent_type": "general-purpose", "prompt": brief});
+            crate::json!({"hook_event_name": "PreToolUse", "session_id": "S", "tool_name": "Agent", "tool_use_id": "tA", "transcript_path": t1, "tool_input": input})
+        };
+        let start = move |id: &str| crate::json!({"hook_event_name": "SubagentStart", "session_id": "S", "agent_id": "a1", "agent_type": "general-purpose", "tool_use_id": id, "transcript_path": t2});
+        let tool = move || crate::json!({"hook_event_name": "PreToolUse", "session_id": "S", "agent_id": "a1", "tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": "ls"}, "transcript_path": t3});
+        let sock = dir.join(format!("{}.sock", std::process::id()));
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *HOLD.lock().unwrap() = Some((reached_tx, release_rx));
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (g, s) = (got.clone(), sock.clone());
+        let step = move || {
+            let launched = ask_socket(&s, &launch());
+            // The start's answer, held past its budget: the socket gives up.
+            let (s1, l1) = (s.clone(), start(HOLD_ID));
+            let first = std::thread::spawn(move || ask_socket(&s1, &l1));
+            reached.recv().unwrap();
+            let first = first.join().unwrap();
+            release.send(()).unwrap();
+            // The resume: its first tool call is given the Binding.
+            let resumed = ask_socket(&s, &start("resume"));
+            let call = ask_socket(&s, &tool());
+            *g.lock().unwrap() = vec![launched, first, resumed, call];
+        };
+        let input = io::BufReader::new(OnRead(Some(Box::new(step))));
+        let every = crate::restart::REFRESH_EVERY;
+        serve_with_hooks_every(&mut server, Some(settings), None, input, Shared::default(), every, Some(sock)).unwrap();
+        let got = got.lock().unwrap().clone();
+        let [_, first, resumed, call] = got.as_slice() else { panic!("{got:?}") };
+        assert!(first.contains("hook time budget") && !first.contains("journal:build-7:0001@"), "the start was not lost: {first}");
+        let given = format!("{resumed}\n{call}");
+        let owed = given.contains("journal:build-7:0001@") && given.contains("journal:build-7:0002@");
+        assert!(owed, "the lost lines were not sent again: {given}");
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1098,7 +1479,8 @@ mod tests {
         let brief = dir.join("BRIEF_GADGET.md");
         std::fs::write(&brief, "Kind: builder\nBuild the gadget.\n").unwrap();
         let prompt = format!("Kind: builder\nLane: GADGET\nRead {} in full.", brief.display()).replace('\\', "/");
-        let input = crate::json!({"prompt": prompt, "description": "gadget", "model": "opus", "effort": "high", "subagent_type": "builder"});
+        let input =
+            crate::json!({"prompt": prompt, "description": "gadget", "model": "opus", "effort": "high", "subagent_type": "builder"});
         let launch = crate::json!({"hook_event_name": "PreToolUse", "session_id": "S", "tool_name": "Agent", "tool_use_id": "row1", "tool_input": input});
         let sock = dir.join(format!("{}.sock", std::process::id()));
         let answer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -1107,7 +1489,8 @@ mod tests {
             *a.lock().unwrap() = ask_socket(&s, &launch);
         };
         let input = io::BufReader::new(OnRead(Some(Box::new(step))));
-        serve_with_hooks_every(&mut server, Some(settings), None, input, Shared::default(), crate::restart::REFRESH_EVERY, Some(sock)).unwrap();
+        serve_with_hooks_every(&mut server, Some(settings), None, input, Shared::default(), crate::restart::REFRESH_EVERY, Some(sock))
+            .unwrap();
         let answer = answer.lock().unwrap().clone();
         assert!(!answer.contains("deny"), "the launch matches the pick: {answer}");
         // The worker finished the launch (its row is written once the answer
@@ -1250,7 +1633,9 @@ mod tests {
             let brief = "Kind: builder\nBuild the widget cache.";
             let input = crate::json!({"description": "d", "subagent_type": "general-purpose", "prompt": brief});
             let args = crate::json!({"event": "PreToolUse", "session_id": "S", "tool_name": "Agent", "tool_use_id": id, "transcript_path": tp, "tool_prompt": brief, "tool_input": input});
-            (crate::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hook", "arguments": args}}).to_string() + "\n").into_bytes()
+            (crate::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hook", "arguments": args}}).to_string()
+                + "\n")
+                .into_bytes()
         };
         let line = |s: String| (s + "\n").into_bytes();
         let ms = std::time::Duration::from_millis;
@@ -1362,7 +1747,9 @@ mod tests {
         let index_db = settings.index_db.clone();
         let msg = |id: &str, agent: &str, tool: &str, input: Value| {
             let args = crate::json!({"event": "PreToolUse", "session_id": "S", "agent_id": agent, "tool_name": tool, "tool_input": input, "tool_use_id": id});
-            (crate::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hook", "arguments": args}}).to_string() + "\n").into_bytes()
+            (crate::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hook", "arguments": args}}).to_string()
+                + "\n")
+                .into_bytes()
         };
         let line = |s: String| (s + "\n").into_bytes();
         let ms = std::time::Duration::from_millis;
@@ -1389,11 +1776,17 @@ mod tests {
         let a = answers(&out);
         for id in ["read", "bash"] {
             let t = &a[id].0;
-            assert!(!t.contains("permissionDecision") && t.contains(crate::hooks::GATE_SKIPPED) && t.contains("slow: queue"), "{id}: {a:?}");
+            assert!(
+                !t.contains("permissionDecision") && t.contains(crate::hooks::GATE_SKIPPED) && t.contains("slow: queue"),
+                "{id}: {a:?}"
+            );
         }
         for id in ["launch", "merge"] {
             let t = &a[id].0;
-            assert!(t.contains("\"permissionDecision\":\"deny\"") && t.contains(crate::hooks::GATE_OVERRUN) && t.contains("slow: queue"), "{id}: {a:?}");
+            assert!(
+                t.contains("\"permissionDecision\":\"deny\"") && t.contains(crate::hooks::GATE_OVERRUN) && t.contains("slow: queue"),
+                "{id}: {a:?}"
+            );
         }
         assert!(!a["again"].0.contains(crate::hooks::GATE_SKIPPED), "{a:?}");
         drop(server);
@@ -1404,7 +1797,10 @@ mod tests {
         assert_eq!((sub.n, sub.overruns, sub.open, sub.refused), (3, 2, 2, 0), "{rows:?}");
         assert!(t["PreToolUse"].refused >= 2 && t["PreToolUse"].overruns >= 2, "{rows:?}");
         // The calls the watchdog answered were not worked.
-        assert!(rows.iter().filter(|r| r.outcome.overrun() && r.event == "PreToolUse" && r.tool != SLOW_TOOL).all(|r| r.work_ms == 0.0), "{rows:?}");
+        assert!(
+            rows.iter().filter(|r| r.outcome.overrun() && r.event == "PreToolUse" && r.tool != SLOW_TOOL).all(|r| r.work_ms == 0.0),
+            "{rows:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1468,7 +1864,9 @@ mod tests {
         });
         let write = |id: &str, file: &str| {
             let args = crate::json!({"event": "PostToolUse", "session_id": "S", "tool_name": "Write", "tool_input": {"file_path": file}, "tool_response": {}, "tool_use_id": id});
-            (crate::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hook", "arguments": args}}).to_string() + "\n").into_bytes()
+            (crate::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hook", "arguments": args}}).to_string()
+                + "\n")
+                .into_bytes()
         };
         let line = |s: String| (s + "\n").into_bytes();
         let ms = std::time::Duration::from_millis;
@@ -1509,3 +1907,7 @@ mod tests_profile;
 #[cfg(test)]
 #[path = "protocol_footer_tests.rs"]
 mod tests_footer;
+
+#[cfg(test)]
+#[path = "protocol_sync_tests.rs"]
+mod tests_sync;

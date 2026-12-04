@@ -230,7 +230,9 @@ pub const HIGHLIGHT_CHARS: usize = 200;
 /// A message naming the first field that is missing or malformed.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     let v = crate::json::parse_bytes(bytes).map_err(|e| format!("manifest: {e}"))?;
-    let s = |o: &Value, k: &str| -> Result<String, String> { o.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("manifest: {k} missing")) };
+    let s = |o: &Value, k: &str| -> Result<String, String> {
+        o.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("manifest: {k} missing"))
+    };
     let version = s(&v, "version")?;
     parse_version(&version).ok_or_else(|| format!("manifest: version {version:?} is not MAJOR.MINOR.PATCH"))?;
     let mut files = Vec::new();
@@ -250,7 +252,11 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     // shape this version does not know, such as the unreleased boolean
     // `plugin_changed`) has no highlights and no plugin change, never a
     // refusal.
-    let highlights = v.get("highlights").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter_map(highlight_line).take(HIGHLIGHTS_MAX).collect()).unwrap_or_default();
+    let highlights = v
+        .get("highlights")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).filter_map(highlight_line).take(HIGHLIGHTS_MAX).collect())
+        .unwrap_or_default();
     let plugin_changed_in = v.get("plugin_changed_in").and_then(Value::as_str).filter(|p| parse_version(p).is_some()).map(str::to_string);
     Ok(Manifest { version, files, highlights, plugin_changed_in })
 }
@@ -419,7 +425,12 @@ impl Updater {
 
     /// Records a swap onto `m`, with what its notice shows.
     fn record_swap(&self, m: &Manifest) {
-        let swap = Swap { from: self.current.clone(), to: m.version.clone(), highlights: m.highlights.clone(), plugin_changed_in: m.plugin_changed_in.clone() };
+        let swap = Swap {
+            from: self.current.clone(),
+            to: m.version.clone(),
+            highlights: m.highlights.clone(),
+            plugin_changed_in: m.plugin_changed_in.clone(),
+        };
         if let Err(e) = update_state(&self.state_dir, |s| s.updated = Some(swap)) {
             eprintln!("atlas: the update to {} is installed, but its notice was not recorded: {e}", m.version);
         }
@@ -649,7 +660,9 @@ impl State {
                 Some(("latest", v)) => s.latest = Some(v.trim().to_string()),
                 Some(("plugin-in", v)) => s.plugin_changed_in = version(v),
                 Some(("highlight", v)) => s.highlights.extend(highlight_line(v)),
-                Some(("updated", v)) => swap = v.split_once(' ').map(|(a, b)| Swap { from: a.trim().to_string(), to: b.trim().to_string(), ..Swap::default() }),
+                Some(("updated", v)) => {
+                    swap = v.split_once(' ').map(|(a, b)| Swap { from: a.trim().to_string(), to: b.trim().to_string(), ..Swap::default() })
+                }
                 Some(("updated-plugin-in", v)) => swap_plugin = version(v),
                 Some(("updated-highlight", v)) => swap_highlights.extend(highlight_line(v)),
                 _ => {}
@@ -905,7 +918,10 @@ impl Notice {
         let plugin = |p: bool| if p { PLUGIN_NOTE } else { "" };
         match self {
             Notice::Available { latest, current, pin: Some(_), plugin: p } => {
-                format!("atlas {latest} is available (you're on {current}, pinned): change update.pin in atlas's configuration to move{}", plugin(*p))
+                format!(
+                    "atlas {latest} is available (you're on {current}, pinned): change update.pin in atlas's configuration to move{}",
+                    plugin(*p)
+                )
             }
             Notice::Available { latest, current, pin: None, plugin: p } => {
                 format!("atlas {latest} is available (you're on {current}, updates off): atlas settings on update{}", plugin(*p))
@@ -1011,6 +1027,9 @@ pub fn banner_once(dir: &Path, p: &Policy) -> Option<String> {
 /// local files only.
 pub fn badge(dir: &Path, p: &Policy, session: Option<&str>) -> Option<String> {
     let server = session.and_then(|s| server_version(dir, s));
+    if let Some(b) = session.and_then(|s| swap_badge(dir, p, s, server.as_deref())) {
+        return Some(b);
+    }
     notice(&read_state(dir)?, p, server.as_deref())?.badge()
 }
 
@@ -1074,6 +1093,112 @@ pub fn note_session(session: &str) {
     }
     seen.insert(session.to_string());
     note_server(dir, session, version);
+    if let Some((st, to, at)) = SWAP_NOW.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        note_swap_session(dir, session, st, &to, at);
+    }
+}
+
+// ------------------------------------------- a session's hot swap (#191)
+
+/// The swap log in the state folder: one line per reconnect notice told and
+/// per hot swap outcome (`<unix time> <what>`).
+pub const SWAP_LOG: &str = "swaps.log";
+
+/// How long the status line shows a swap that went live.
+const LIVE_BADGE_SECS: u64 = 3600;
+
+/// Where a session's hot swap stands, for its status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapState {
+    /// Asked for, not tried yet.
+    Pending,
+    /// A try fell back; tried again later.
+    Retrying,
+    /// The new binary serves the session.
+    Live,
+    /// Given up: the session must reconnect.
+    Blocked,
+}
+
+impl SwapState {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            SwapState::Pending => "pending",
+            SwapState::Retrying => "retrying",
+            SwapState::Live => "live",
+            SwapState::Blocked => "blocked",
+        }
+    }
+
+    pub(crate) fn parse(w: &str) -> Option<SwapState> {
+        [SwapState::Pending, SwapState::Retrying, SwapState::Live, SwapState::Blocked].into_iter().find(|s| s.word() == w)
+    }
+}
+
+/// This process's swap state, for sessions it sees later.
+static SWAP_NOW: Mutex<Option<(SwapState, String, u64)>> = Mutex::new(None);
+
+/// Records the hot swap state `st` (to release `to`, at unix time `at`) of
+/// `session`'s server.
+pub fn note_swap_session(dir: &Path, session: &str, st: SwapState, to: &str, at: u64) {
+    let Some(p) = session_file(dir, session).map(|p| p.with_extension("swap")) else { return };
+    if let Some(d) = p.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let _ = crate::fsio::replace_atomic(&p, format!("{} {to} {at}\n", st.word()).as_bytes());
+}
+
+/// Records this process's hot swap state for every session it answers
+/// ([`register_server`]); a live swap also records the session's server as
+/// running `to`.
+pub fn note_swap(st: SwapState, to: &str) {
+    let at = unix_now();
+    *SWAP_NOW.lock().unwrap_or_else(|p| p.into_inner()) = Some((st, to.to_string(), at));
+    let g = SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((dir, _, seen)) = g.as_ref() else { return };
+    for s in seen {
+        if st == SwapState::Live {
+            note_server(dir, s, to);
+        }
+        note_swap_session(dir, s, st, to, at);
+    }
+}
+
+fn swap_record(dir: &Path, session: &str) -> Option<(SwapState, String, u64)> {
+    let t = fs::read_to_string(session_file(dir, session)?.with_extension("swap")).ok()?;
+    let mut w = t.split_whitespace();
+    let st = SwapState::parse(w.next()?)?;
+    let to = w.next()?.to_string();
+    Some((st, to, w.next().and_then(|a| a.parse().ok()).unwrap_or(0)))
+}
+
+/// The status line badge of `session`'s hot swap, when it has one to show:
+/// the staged version while pending or retrying, the swapped-to version for
+/// an hour once live. A blocked swap shows the reconnect badge instead.
+fn swap_badge(dir: &Path, p: &Policy, session: &str, server: Option<&str>) -> Option<String> {
+    if !p.release || !p.notify {
+        return None;
+    }
+    let (st, to, at) = swap_record(dir, session)?;
+    if to != p.current {
+        return None;
+    }
+    match st {
+        SwapState::Pending | SwapState::Retrying if server == Some(to.as_str()) => None,
+        SwapState::Pending => Some(format!("atlas {to}: swapping in")),
+        SwapState::Retrying => Some(format!("atlas {to}: swap retrying")),
+        SwapState::Live if unix_now().saturating_sub(at) < LIVE_BADGE_SECS => Some(format!("atlas {to}: swapped in, no reconnect")),
+        SwapState::Live | SwapState::Blocked => None,
+    }
+}
+
+/// Appends `what` to the swap log in `dir`.
+pub fn log_swap(dir: &Path, what: &str) {
+    use std::io::Write as _;
+    let _ = fs::create_dir_all(dir);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join(SWAP_LOG)) {
+        let _ = writeln!(f, "{} {what}", unix_now());
+    }
 }
 
 // ------------------------------------------------- the running server's check
@@ -1126,6 +1251,7 @@ pub fn tell_reconnect(dir: &Path, to: &str, plugin: Option<&str>) {
     let changed_in = read_state(dir).and_then(|s| plugin_changed_in_of(&s, to).map(str::to_string));
     let n = Notice::Ready { to: to.to_string(), plugin: plugin_needs_update(changed_in.as_deref(), plugin) };
     *g = (Some(n.banner()), Some(to.to_string()));
+    log_swap(dir, &format!("told {to}"));
 }
 
 /// How long the live loop waits before its next check: until the hour the
@@ -1152,33 +1278,56 @@ pub fn next_check_in(dir: &Path, check_every: Duration, every: Duration) -> Dura
 /// loop compares against that version. Either leaves this server's user a
 /// reconnect notice (with `u.notify`) for the next hook answer
 /// ([`take_live_notice`]); a failure is told on stderr and the loop goes on.
-pub fn spawn_live(mut u: Updater, every: Duration) -> LiveCheck {
+pub fn spawn_live(u: Updater, every: Duration) -> LiveCheck {
+    spawn_live_swapping(u, every, None)
+}
+
+/// [`spawn_live`] where a staged release is hot swapped in by `swap`
+/// (#191) instead of told as a reconnect; `None` tells it.
+pub fn spawn_live_swapping(mut u: Updater, every: Duration, swap: Option<crate::hot_swap::Swap>) -> LiveCheck {
     u.live = true;
     let plugin = installed_plugin_version(&u.exe);
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let s2 = stop.clone();
     let thread = std::thread::Builder::new()
         .name("atlas-update-live".into())
-        .spawn(move || loop {
-            {
-                let wait = next_check_in(&u.state_dir, u.check_every, every);
-                let (m, cv) = &*s2;
-                let g = m.lock().unwrap_or_else(|p| p.into_inner());
-                let (g, _) = cv.wait_timeout_while(g, wait, |stopped| !*stopped).unwrap_or_else(|p| p.into_inner());
-                if *g {
-                    return;
-                }
-            }
-            match u.check() {
-                Outcome::Swapped { to, .. } | Outcome::Installed { latest: to } => {
-                    if u.notify {
-                        tell_reconnect(&u.state_dir, &to, plugin.as_deref());
+        .spawn(move || {
+            // The startup jobs a swap holds start after the first check, or
+            // now when none is due yet (#191, review S4 of #492).
+            let mut first = true;
+            loop {
+                {
+                    let wait = next_check_in(&u.state_dir, u.check_every, every);
+                    if first && !wait.is_zero() {
+                        if let Some(s) = &swap {
+                            s.start_jobs();
+                        }
                     }
-                    u.current = to;
+                    let (m, cv) = &*s2;
+                    let g = m.lock().unwrap_or_else(|p| p.into_inner());
+                    let (g, _) = cv.wait_timeout_while(g, wait, |stopped| !*stopped).unwrap_or_else(|p| p.into_inner());
+                    if *g {
+                        return;
+                    }
                 }
-                o => {
-                    if let Some(m) = o.miss() {
-                        eprintln!("atlas: update (hourly check): {m}");
+                match u.check() {
+                    Outcome::Swapped { to, .. } | Outcome::Installed { latest: to } => {
+                        match &swap {
+                            Some(s) => s.request(&to),
+                            None if u.notify => tell_reconnect(&u.state_dir, &to, plugin.as_deref()),
+                            None => {}
+                        }
+                        u.current = to;
+                    }
+                    o => {
+                        if let Some(m) = o.miss() {
+                            eprintln!("atlas: update (hourly check): {m}");
+                        }
+                    }
+                }
+                if std::mem::take(&mut first) {
+                    if let Some(s) = &swap {
+                        s.start_jobs();
                     }
                 }
             }

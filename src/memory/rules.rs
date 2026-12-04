@@ -28,11 +28,14 @@ pub const CHECKED: &str = "rule_checked";
 /// The source and export of a project's root `CLAUDE.md` under a yes.
 pub const CLAUDE_MD: &str = "claude-md";
 
-/// What `memory.rules` asks of atlas. Experimental, off by default.
+/// What `memory.rules` asks of atlas. Experimental, off by default, except
+/// that a `recall {query}` answers live unless `memory.rules` is set
+/// ([`crate::memory::settings::RecallSettings::query_rules`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     /// Unset, the default: what the configuration names by hand is synced
-    /// and recalled as it always was.
+    /// and recalled as it always was (a set `false` is also the off switch of
+    /// the default live query recall).
     #[default]
     Today,
     /// `true`: the project's memory folder and root `CLAUDE.md` are found, a hit
@@ -486,10 +489,45 @@ pub fn live_of(store: &MemoryStore, key: &str) -> Result<Option<Head>> {
     Ok(None)
 }
 
+/// Characters of the replaced record's title a `replaces` tag carries.
+const TAG_TITLE_CHARS: usize = 80;
+
+/// The tag a live successor carries for the superseded record `old`:
+/// `replaces KEY: "TITLE"`, the title on one line and cut at
+/// [`TAG_TITLE_CHARS`] (measured as the title tag, journal:ATLAS-V03:0589: the
+/// reader tells the successor from a record it merely resembles). A record
+/// with no title is `replaces KEY`.
+pub fn replaces_tag(old: &Head) -> String {
+    let title: String = old.title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(TAG_TITLE_CHARS).collect();
+    if title.is_empty() {
+        format!("replaces {}", old.key)
+    } else {
+        format!("replaces {}: \"{title}\"", old.key)
+    }
+}
+
+/// Whether a record sits in `lane`: that lane or a sub-lane of it (`X/2`).
+pub fn in_lane(h: &Head, lane: &str) -> bool {
+    h.scope == lane || h.scope.strip_prefix(lane).is_some_and(|r| r.starts_with('/'))
+}
+
+/// How near a record is to the asking `lane`: 0 for that lane or a sub-lane of
+/// it, 1 for the parent of a sub-lane (`X` for `X/2`, which also holds `X`'s
+/// other sub-lanes), 2 for the rest.
+pub fn lane_tier(h: &Head, lane: &str) -> u8 {
+    if in_lane(h, lane) {
+        0
+    } else if lane.rsplit_once('/').is_some_and(|(parent, _)| in_lane(h, parent)) {
+        1
+    } else {
+        2
+    }
+}
+
 /// What one search hit shows, in order, the live ruling first:
 ///
-/// * a superseded record: its live successor, tagged `replaces KEY` (the old
-///   text stays one `recall {key}` away);
+/// * a superseded record: its live successor, tagged `replaces KEY: "TITLE"`
+///   (the old text stays one `recall {key}` away);
 /// * a record others amend: those later records, then the record, all kept;
 /// * anything else: itself.
 ///
@@ -501,7 +539,7 @@ pub fn live_of(store: &MemoryStore, key: &str) -> Result<Option<Head>> {
 pub fn live_view(store: &MemoryStore, hit: Head) -> Result<Vec<(Head, Vec<String>)>> {
     if hit.status != "active" {
         return Ok(match live_of(store, &hit.key)? {
-            Some(live) => vec![(live, vec![format!("replaces {}", hit.key)])],
+            Some(live) => vec![(live, vec![replaces_tag(&hit)])],
             None => Vec::new(),
         });
     }
@@ -548,24 +586,38 @@ pub struct LiveHit {
 ///
 /// * `rows` - the search's rows, best first.
 /// * `terms`, `kind`, `scope`, `need` - as in [`MemoryStore::search_sure`].
+/// * `lane` - the asking agent's lane: after the leading hits, its records (and
+///   its sub-lanes') come ahead of the rest, each group in rank order. `None`
+///   keeps the rank order as it was.
 ///
 /// # Errors
 ///
 /// [`crate::Error::Db`].
-pub fn live_hits(store: &MemoryStore, mut rows: Vec<(Head, f64, usize)>, terms: &[String], kind: Option<&str>, scope: Option<&str>, need: usize) -> Result<Vec<LiveHit>> {
+#[allow(clippy::too_many_arguments)]
+pub fn live_hits(
+    store: &MemoryStore,
+    mut rows: Vec<(Head, f64, usize)>,
+    terms: &[String],
+    kind: Option<&str>,
+    scope: Option<&str>,
+    need: usize,
+    lane: Option<&str>,
+) -> Result<Vec<LiveHit>> {
     let sure = store.search_sure(terms, kind, scope, need)?;
-    let ids: Vec<i64> = sure.iter().map(|(h, _, _)| h.rid).collect();
+    let ids: std::collections::HashSet<i64> = sure.iter().map(|(h, _, _)| h.rid).collect();
+    let mut have: std::collections::HashSet<i64> = rows.iter().map(|(h, _, _)| h.rid).collect();
     for row in sure {
-        if !rows.iter().any(|(h, _, _)| h.rid == row.0.rid) {
+        if have.insert(row.0.rid) {
             rows.push(row);
         }
     }
     let mut out: Vec<LiveHit> = Vec::with_capacity(rows.len());
+    let mut at: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
     for (hit, score, _) in rows {
         let is_sure = ids.contains(&hit.rid);
         for (head, tags) in live_view(store, hit)? {
             let first = is_sure && !tags.is_empty();
-            match out.iter_mut().find(|x| x.head.rid == head.rid) {
+            match at.get(&head.rid).map(|&i| &mut out[i]) {
                 Some(x) => {
                     x.sure |= is_sure;
                     x.first |= first;
@@ -575,12 +627,104 @@ pub fn live_hits(store: &MemoryStore, mut rows: Vec<(Head, f64, usize)>, terms: 
                         }
                     }
                 }
-                None => out.push(LiveHit { head, score, tags, sure: is_sure, first }),
+                None => {
+                    at.insert(head.rid, out.len());
+                    out.push(LiveHit { head, score, tags, sure: is_sure, first });
+                }
             }
         }
     }
-    out.sort_by_key(|x| !x.first);
+    // Stable: within a group the search's rank holds.
+    out.sort_by_key(|x| (!x.first, lane.map_or(0, |l| lane_tier(&x.head, l))));
     Ok(out)
+}
+
+/// Rows a lane-first search ranks before it reorders them: a lane's records
+/// can sit far down a store-wide ranking (journal:ATLAS-V03:0589: 48 rows
+/// held hSLT at 65, 3000 at 71).
+pub const LANE_ROWS: usize = 3000;
+
+/// The default `recall {query}` hits: [`live_hits`] over a [`Mode::Live`]
+/// search, at most `cap` of them. With a `lane` the search ranks
+/// [`LANE_ROWS`] rows, so the lane's records are found wherever they rank, and
+/// the lane's come first; the answer is cut at `cap` after that, keeping every
+/// `sure` hit (a ruling is never dropped for the cut). Without a lane the
+/// search is `cap` + 1 rows, as before.
+///
+/// Returns the hits and whether the cut dropped any.
+///
+/// # Errors
+///
+/// [`crate::Error::Db`].
+pub fn live_recall(
+    store: &MemoryStore,
+    terms: &[String],
+    kind: Option<&str>,
+    scope: Option<&str>,
+    need: usize,
+    lane: Option<&str>,
+    cap: usize,
+) -> Result<(Vec<LiveHit>, bool)> {
+    live_recall_in(store, terms, kind, scope, need, lane, cap, LANE_ROWS)
+}
+
+/// [`live_recall`] with the window a lane's search ranks as a parameter, so a
+/// test can make a small store exceed it.
+///
+/// # Errors
+///
+/// [`crate::Error::Db`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn live_recall_in(
+    store: &MemoryStore,
+    terms: &[String],
+    kind: Option<&str>,
+    scope: Option<&str>,
+    need: usize,
+    lane: Option<&str>,
+    cap: usize,
+    window: usize,
+) -> Result<(Vec<LiveHit>, bool)> {
+    let mut past;
+    let rows = match lane {
+        None => {
+            let mut rows = store.search_with(terms, kind, scope, cap + 1, Mode::Live)?;
+            past = rows.len() > cap;
+            rows.truncate(cap);
+            rows
+        }
+        // Only the top `cap` rows and the lane's top `cap` can survive the cut
+        // below, so the walk keeps light rows (no title or body) and only the
+        // kept ones are read in full and expanded.
+        Some(l) => {
+            let mut rows = store.ranked_rows(terms, kind, scope, window, Mode::Live, true)?;
+            // A full window means the search itself dropped rows past it.
+            past = rows.len() >= window;
+            let (mut top, mut near) = (0, [0usize; 2]);
+            let before = rows.len();
+            rows.retain(|(h, _)| {
+                let tier = usize::from(lane_tier(h, l));
+                top += 1;
+                if tier < 2 {
+                    near[tier] += 1;
+                }
+                top <= cap || (tier < 2 && near[tier] <= cap)
+            });
+            past |= rows.len() < before;
+            store.full_rows(rows, terms, true)?
+        }
+    };
+    let mut hits = live_hits(store, rows, terms, kind, scope, need, lane)?;
+    if lane.is_some() {
+        let before = hits.len();
+        let mut kept = 0;
+        hits.retain(|x| {
+            kept += usize::from(!x.sure);
+            x.sure || kept <= cap
+        });
+        past |= hits.len() < before;
+    }
+    Ok((hits, past))
 }
 
 /// The date a ruling states, the first `YYYY-MM-DD` in its text. Store time is
@@ -750,3 +894,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod lean_tests;

@@ -694,6 +694,25 @@ const HEAD_SQL: &str = head_sql!("v.body, v.sha, v.chain", "v.src_path, v.src_li
 /// more). Body, sha, chain and anchor are left empty: every column stored
 /// after the body is, since reading one walks the body's overflow pages.
 const HEAD_SQL_NO_BODY: &str = head_sql!("'', '', ''", "NULL, NULL, NULL");
+/// A search's head, read in full: no supersede columns, as a search's caller
+/// asks [`rules::live_of`] for those.
+const FULL_HEAD_SQL: &str = "SELECT r.rid, r.key, r.kind, r.sub, r.scope, r.status, v.seq, v.time, v.title, v.meta, v.body, v.sha, v.chain, NULL, NULL, v.src_path, v.src_line, v.src
+     FROM records r JOIN versions v ON v.vid = r.head WHERE r.rid = ?1";
+/// A search walk's light row: what decides whether a row passes and how near
+/// a lane it is, from `records` alone, with no version read.
+const LIGHT_HEAD_SQL: &str = "SELECT r.rid, r.key, r.kind, r.sub, r.scope, r.status, 0, '', '', '', '', '', '', NULL, NULL, NULL, NULL, NULL FROM records r WHERE r.rid = ?1";
+
+#[cfg(test)]
+thread_local! {
+    /// Full heads a search read on this thread, for the tests that count them.
+    pub(crate) static FULL_HEADS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one full head read (tests only).
+fn count_full_head() {
+    #[cfg(test)]
+    FULL_HEADS_READ.with(|c| c.set(c.get() + 1));
+}
 
 fn head_row(row: &crate::db::Row<'_>) -> crate::db::Result<Head> {
     Ok(Head {
@@ -1254,6 +1273,21 @@ impl MemoryStore {
     ///
     /// [`Error::Db`].
     pub fn search_with(&self, terms: &[String], kind: Option<&str>, scope: Option<&str>, limit: usize, mode: rules::Mode) -> Result<Vec<(Head, f64, usize)>> {
+        let rows = self.ranked_rows(terms, kind, scope, limit, mode, false)?;
+        self.full_rows(rows, terms, false)
+    }
+
+    /// The rows of [`MemoryStore::search_with`] before their heads are read in
+    /// full: the walk of the ranking that decides which rows pass and stops at
+    /// `limit`, in rank order with each score. With `light` a row carries only
+    /// its rid, key, kind, scope and status (no title, meta or body), enough
+    /// to apply a lane's cut; [`MemoryStore::full_rows`] reads the rest for the
+    /// rows kept.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Db`].
+    pub(crate) fn ranked_rows(&self, terms: &[String], kind: Option<&str>, scope: Option<&str>, limit: usize, mode: rules::Mode, light: bool) -> Result<Vec<(Head, f64)>> {
         if terms.is_empty() || !self.any_record(kind, scope)? {
             return Ok(Vec::new());
         }
@@ -1265,10 +1299,7 @@ impl MemoryStore {
         // Rank in FTS5 alone, then fetch the few heads: joining inside the
         // ranked query measured 3.4x slower.
         let ranking = "SELECT rowid, -bm25(records_fts, 2.0, 1.0) FROM records_fts WHERE records_fts MATCH ?1 ORDER BY bm25(records_fts, 2.0, 1.0)";
-        let mut st = self.conn.prepare_cached(
-            "SELECT r.rid, r.key, r.kind, r.sub, r.scope, r.status, v.seq, v.time, v.title, v.meta, v.body, v.sha, v.chain, NULL, NULL, v.src_path, v.src_line, v.src
-             FROM records r JOIN versions v ON v.vid = r.head WHERE r.rid = ?1",
-        )?;
+        let mut st = self.conn.prepare_cached(if light { LIGHT_HEAD_SQL } else { FULL_HEAD_SQL })?;
         let passes = |h: &Head| -> Result<bool> {
             if h.kind == "block" || kind.is_some_and(|k| k != h.kind) || scope.is_some_and(|s| s != h.scope) || (mode == rules::Mode::Off && rules::managed_kind(&h.kind)) {
                 return Ok(false);
@@ -1282,6 +1313,9 @@ impl MemoryStore {
         let first: Vec<(i64, f64)> = self.conn.prepare_cached(&format!("{ranking} LIMIT ?2"))?.query_map(params![q, page as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<crate::db::Result<_>>()?;
         let mut rows: Vec<(Head, f64)> = Vec::with_capacity(want);
         for &(rid, score) in &first {
+            if !light {
+                count_full_head();
+            }
             let Some(h) = st.query_row([rid], head_row).optional()? else { continue };
             if passes(&h)? {
                 rows.push((h, score));
@@ -1303,6 +1337,9 @@ impl MemoryStore {
                 if !pass.contains(&rid) {
                     continue;
                 }
+                if !light {
+                    count_full_head();
+                }
                 let Some(h) = st.query_row([rid], head_row).optional()? else { continue };
                 if passes(&h)? {
                     rows.push((h, score));
@@ -1312,8 +1349,29 @@ impl MemoryStore {
                 }
             }
         }
+        Ok(rows)
+    }
+
+    /// Read the full head of each walked row and count how many of `terms` its
+    /// title and body hold. With `light`, the rows are light and each is read
+    /// again by rid; otherwise they are full and only counted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Db`].
+    pub(crate) fn full_rows(&self, rows: Vec<(Head, f64)>, terms: &[String], light: bool) -> Result<Vec<(Head, f64, usize)>> {
+        let mut st = self.conn.prepare_cached(FULL_HEAD_SQL)?;
         let mut out = Vec::with_capacity(rows.len());
         for (h, score) in rows {
+            let h = if light {
+                count_full_head();
+                match st.query_row([h.rid], head_row).optional()? {
+                    Some(h) => h,
+                    None => continue,
+                }
+            } else {
+                h
+            };
             let hay = format!("{}
 {}", h.title, h.body).to_lowercase();
             let matched = terms.iter().filter(|t| contains_word(&hay, t)).count();

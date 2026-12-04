@@ -89,6 +89,17 @@ fn gates_are_read_as_whole_words() {
     assert_eq!(gates_of("gate stored and required"), None);
 }
 
+/// TASK-JUDGE 0385: a gate that failed, was fixed and reran green passed;
+/// a fix with no green after it still fails.
+#[test]
+fn a_fixed_then_green_gate_reads_as_pass() {
+    assert_eq!(gates_of("gates: 1 fail (fixed, rerun green)"), Some("pass"));
+    assert_eq!(gates_of("gates: 2 failed"), Some("fail"));
+    assert_eq!(gates_of("gates red"), Some("fail"));
+    assert_eq!(gates_of("gates: 0 failed, all green"), Some("pass"));
+    assert_eq!(gates_of("gates: 1 fail, fixed later"), Some("fail"));
+}
+
 #[test]
 fn a_row_with_no_pr_is_noted() {
     let log = log_with("nopr", &lines(&[row("L", "b.md", "a1", "")]));

@@ -1264,7 +1264,7 @@ pub fn run(args: Vec<String>) -> R {
     let ident = crate::wiki::Ident { name: &public_name, email: &public_email };
     let wiki = crate::wiki::prepare(&pages, &wiki_remote, &public_repo, &tag, &ident, &stage.join("wiki"))?;
     if wiki.changed {
-        say(&format!("wiki commit: atlas {tag} wiki, {} pages; against the wiki as it is:", names.len()));
+        say(&format!("wiki commit: atlas {tag} wiki, {} files; against the wiki as it is:", names.len()));
         for l in wiki.stat.lines() {
             println!("  {l}");
         }

@@ -63,6 +63,14 @@ impl Write for ChanWriter {
 /// Hook settings with recall and compaction on, in a project, budgets long
 /// enough that no answer here is the watchdog's.
 fn settings(dir: &Path) -> Settings {
+    let mut s = default_settings(dir);
+    // The Recall answer, whose lane view shows the brief crossed over.
+    s.recall.subagent_context = atlas::memory::settings::SubagentContext::Recall;
+    s
+}
+
+/// [`settings`] with `recall.subagent_context` as shipped (unset).
+fn default_settings(dir: &Path) -> Settings {
     let mut s = Settings::from_config(None, &dir.join("state").join("index.sqlite")).unwrap();
     s.snapshot_secs = 0;
     s.recall.fts_floor = 0.0;
@@ -170,6 +178,46 @@ fn a_brief_and_a_subagents_card_carry_across_socket_events() {
     let card = call();
     assert!(card.contains("atlas checkpoint"), "the agent's card was not given after its compaction: {card}");
     assert!(!call().contains("atlas checkpoint"), "the card was given twice");
+
+    drop(tx);
+    serving.join().unwrap();
+}
+
+/// The shipped default over the socket: the server's setup sets the Binding
+/// compiler, so a start whose brief declares a lane is given that lane's
+/// Binding block, not the Recall fallback's lane view.
+#[test]
+fn the_default_gives_the_binding_block_over_the_socket() {
+    let t = Temp::new("socket-binding-default");
+    let dir = t.path().to_path_buf();
+    let s = default_settings(&dir);
+    seed(&s);
+    let parent = dir.join("proj").join("s1.jsonl");
+    transcript(&parent, 200_000, false);
+    let tp = parent.to_string_lossy().into_owned();
+    let vault = dir.join("vault");
+    write(&vault.join("A.md"), "# A\n\nalpha\n");
+    let mut server = server_with(&[("v".into(), vault)], &dir.join("state").join("vaults.sqlite"));
+    let sock = dir.join(format!("{}.sock", std::process::id()));
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let input = BufReader::new(ChanReader { rx, buf: Vec::new(), at: 0 });
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let at = sock.clone();
+    let serving = std::thread::spawn(move || {
+        atlas::protocol::serve_with_hooks_every(&mut server, Some(s), None, input, ChanWriter(out_tx), atlas::restart::REFRESH_EVERY, Some(at)).unwrap();
+    });
+    let warm = json!({"event": "PreToolUse", "session_id": "s1", "tool_name": "TodoWrite", "tool_input": {"todos": []}, "tool_use_id": "warm"});
+    let m = json!({"jsonrpc": "2.0", "id": "warm", "method": "tools/call", "params": {"name": "hook", "arguments": warm}});
+    tx.send(format!("{m}\n").into_bytes()).unwrap();
+    out_rx.recv().expect("the server answered the stdio hook");
+
+    let brief = "Lane: build-7\nContinue the gadget exporter: it writes with temp files and renames them into place.";
+    let launch = json!({"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Agent", "tool_use_id": "t-a1", "transcript_path": tp,
+        "tool_input": {"description": "d", "subagent_type": "general-purpose", "prompt": brief}});
+    assert!(!send(&sock, launch).contains("\"deny\""));
+    let start = send(&sock, json!({"hook_event_name": "SubagentStart", "session_id": "s1", "agent_id": "a1", "agent_type": "general-purpose", "transcript_path": tp}));
+    assert!(start.contains("atlas binding: lane build-7") && start.contains("journal:build-7:0002@"), "no Binding block at the start: {start}");
+    assert!(!start.contains("# brief"), "the start was the Recall fallback: {start}");
 
     drop(tx);
     serving.join().unwrap();

@@ -226,6 +226,8 @@ fn hook_settings(f: &Fixture, o: &OrchestrateSpec) -> Settings {
     let mut s = Settings::from_config(None, &f.root.join("state").join("index.sqlite")).unwrap();
     s.snapshot_secs = 0;
     s.orchestrate = atlas::orchestrate::resolve(Some(o), None, None, |_| None);
+    // The ledger's answers, without guided mode's first-run card.
+    s.orchestrate.guided = false;
     s.graph = Some(Arc::new(Graph { name: "p".into(), repos: f.repos(), ..Graph::default() }));
     assert_eq!(s.store, f.store_path());
     s

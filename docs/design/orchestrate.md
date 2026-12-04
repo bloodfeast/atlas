@@ -139,6 +139,7 @@ also in `atlas settings`.
   "disk_full_minutes": 10,
   "default_kind": "builder",
   "mode": "enforced",
+  "guided": true,
   "fresh": "auto",
   "types": {"Explore": "research", "Plan": "research"},
   "kinds": {
@@ -185,13 +186,26 @@ also in `atlas settings`.
   - `off`: nothing.
 - **`fresh`** (per kind, else `orchestrate.fresh`, default `auto`): `auto` or `ask`. When an agent that passed its soft point finishes, the orchestrator is told
   either to start a fresh agent from the lane's handoff (`auto`) or to ask the user first (`ask`).
+- **`guided`** (`orchestrate.guided`, a boolean, default true when absent): guided nudges, advisory lines said
+  once a session that never deny. The first Agent launch of a session gets a short first-run card pointing to
+  the orchestrate skill; a builder launch with no readable brief is told to use the header template (the brief
+  rule's `BRIEF_<NAME>.md` and `HEADER_TEMPLATE`), or, with a `Ticket:` line, to draft it with
+  `atlas brief --ticket KEY --out PATH`; a builder hand-back naming a PR no review entry reads gets a review-owed
+  line with a ready reviewer launch; and, with no review roles set, a `gh pr merge` of a head no review entry
+  reads gets a warning. `false` turns all of them and the card off. It is not `mode` (the context-limit mode,
+  whose default stays `enforced`). A command hook (a process per event) says none of them.
+- **`atlas brief --ticket KEY --out PATH`** drafts a builder brief from a tracker issue (project tracking must be
+  configured): `Kind:` and `Lane:` guessed for the orchestrator to confirm, `Ticket: KEY`, `Acceptance:` from the
+  acceptance criteria (else the description, else `none named`), `Deliverables:`, `Captures:`, `Art:`,
+  `Builds on:` and a short goal, at most 3 KB and never the ticket's JSON. A key that is not issue-key shaped, or
+  no tracking configured, is a one-line error and nothing is written.
 - **`cap.warn_every`** (default 25,000) still spaces repeated soft warnings. `cap.main_session` still applies the
   `cap` limits to the main session.
 
 ### 3.1 Asking
 
 Orchestrated mode is never turned on silently, and never defaulted without a question (Q-OR1). It is asked
-in three places, the way the other setup options are:
+in three places, the way the other setup options are. Guided mode (`orchestrate.guided`, on by default) never turns the caps on: it only nudges, and `orchestrate.enabled` stays false until the user says yes.
 
 - **`atlas --setup`** runs `atlas settings offer`, which asks after the Claude Code settings: *Work in
   orchestrated mode? [y/N]*. On yes it asks each option in turn, with the value in effect in brackets (Enter
@@ -270,7 +284,9 @@ and covers:
 - caps, and what to do on a cap denial (queue, do not retry);
 - handing off at the context limit, then a fresh agent;
 - verify-then-merge;
-- purging finished work.
+- purging finished work;
+- the guided loop (brief, judge, launch, review at hand-back, merge), which guided mode's first-run card points
+  to on a session's first Agent launch.
 
 It uses no project names.
 

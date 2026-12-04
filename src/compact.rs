@@ -1222,7 +1222,7 @@ fn file_stamp(path: &Path) -> Stamp {
 }
 
 /// An atlas MCP tool: `mcp__atlas__*` or a plugin's `mcp__plugin_*_atlas__*`.
-fn is_atlas_tool(tool: &str) -> bool {
+pub(crate) fn is_atlas_tool(tool: &str) -> bool {
     tool.strip_prefix("mcp__").and_then(|t| t.split("__").next()).is_some_and(|server| server == "atlas" || server.ends_with("_atlas"))
 }
 
